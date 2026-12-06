@@ -91,5 +91,14 @@ await flatten(targetConfig()).find(n=>n.props['aria-label']==='立即同步 Cook
 assert.equal(targetWrites[0].path,'plugin/DoubanWatchSync/cookie-target');
 assert.deepEqual(targetWrites[0].body,{action:'sync',url:'http://current-form.test:8096',username:'admin',password:'simulated-secret',enabled:true});
 assert.equal(flatten(targetConfig()).find(n=>n.props['aria-label']==='Emby 管理员密码').props.value,'');
+const segmentWrites=[];
+const splitPage=Page.setup({pluginId:'DoubanWatchSync',api:{get:async()=>({servers:[],archive:[{key:'show',title:'剧集',source_title:'剧集',type:'电视剧',season:2,episode:25,status:'do',subject_id:'100'}],pending:[],unmatched:[]}),post:async(path,body)=>{segmentWrites.push(body);return{success:true,data:{success:true,message:'分段已提交'}};}}},{emit:()=>{}});
+for(const fn of mounted.splice(0))await fn();
+flatten(splitPage()).find(n=>n.props['aria-label']==='修正 / 重新同步').props.onClick();
+flatten(splitPage()).find(n=>n.props['aria-label']==='按集数分段匹配').props.onChange({target:{checked:true}});
+assert.equal(flatten(splitPage()).find(n=>n.props['aria-label']==='起始集（Emby）').props.value,'25');
+flatten(splitPage()).find(n=>n.props['aria-label']==='豆瓣编号').props.onInput({target:{value:'200'}});
+await flatten(splitPage()).find(n=>n.props['aria-label']==='保存分段并同步').props.onClick();
+assert.equal(segmentWrites[0].episode_start,'25');assert.equal(segmentWrites[0].episode_end,'');assert.equal(segmentWrites[0].subject_id,'200');
 for(const fn of unmounted)fn();
 console.log('前端配置、登录、海报、跨服务器合并进度和仪表盘刷新：通过');

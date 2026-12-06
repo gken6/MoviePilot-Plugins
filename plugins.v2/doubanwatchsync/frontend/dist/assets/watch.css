@@ -3,3 +3,7 @@
 .dw-login-qr{margin:12px 0}.dw-login-qr img{display:block;background:#fff;padding:8px;border-radius:8px;box-sizing:content-box}
 
 .dw-cookie-target{border:1px solid var(--dw-line);border-radius:12px;padding:20px;margin:24px 0}.dw-cookie-fields{display:grid;grid-template-columns:2fr 1fr 1fr;gap:14px}.dw-cookie-actions{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-top:18px}.dw-cookie-state{display:grid;gap:4px;font-size:13px}.dw-cookie-state small{color:var(--dw-muted);font-size:12px}.dw-cookie-target>.dw-subtle{margin:12px 0 0}@media(max-width:760px){.dw-cookie-fields{grid-template-columns:1fr 1fr}.dw-cookie-fields>.dw-field:first-child{grid-column:1/-1}.dw-cookie-actions{align-items:flex-start;flex-direction:column}.dw-cookie-target{padding:16px}}
+
+.dw-range-controls{margin-bottom:16px}.dw-range-toggle{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}.dw-range-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}.dw-range-controls p{margin-top:8px}
+
+.dw-match-dialog{max-height:calc(100dvh - 32px);overflow-y:auto}

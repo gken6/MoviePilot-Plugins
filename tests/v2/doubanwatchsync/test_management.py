@@ -76,7 +76,7 @@ def runtime(monkeypatch):
     spec = importlib.util.spec_from_file_location(name, ROOT / '__init__.py', submodule_search_locations=[str(ROOT)])
     plugin_module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, plugin_module)
-    for suffix in ('doubanclient', 'mediaserver', 'management', 'auth', 'qrnotify', 'embycookie', 'compat'):
+    for suffix in ('doubanclient', 'mediaserver', 'management', 'auth', 'qrnotify', 'embycookie', 'ranges', 'compat'):
         monkeypatch.setitem(sys.modules, name + '.' + suffix, None)
         sys.modules.pop(name + '.' + suffix)
     spec.loader.exec_module(plugin_module)
@@ -2885,3 +2885,156 @@ def test_success_notification_error_cannot_break_login_or_forward(runtime, monke
     runtime[3][-1][1]()
     assert calls == ['verified'] and plugin.get_data(module.RESULT)['status'] == '同步成功'
     assert plugin.post_message.call_count == 2
+
+
+def split_setup(runtime, *, start=25, end='', count=24, kind='TV'):
+    plugin = runtime[0]
+    record = {'title':'剧集','source_title':'剧集','type':'电视剧','season':2,'episode':25,
+              'server_name':'mp-server','item_id':'episode25','subject_id':'100','status':'do'}
+    key = plugin._range_base(record)
+    plugin.save_data('archive', {key:record})
+    plugin.save_data('manual_matches', {key:{'subject_id':'100','ignore':False}})
+    plugin._subject_detail = Mock(return_value={'title':'后半部','media_type':kind,'episodes_count':count})
+    plugin._subject_episode_count = Mock(return_value=count)
+    plugin._clear_record_poll = Mock()
+    plugin._write_douban = Mock(side_effect=AssertionError('range definition must not write to Douban'))
+    result = plugin.api_match({'key':key,'action':'sync','subject_id':'200','episode_start':start,'episode_end':end})
+    return plugin, key, record, result
+
+
+def test_split_infers_end_and_preserves_first_subject(runtime):
+    plugin, base, record, result = split_setup(runtime)
+    assert result['success']
+    runtime[3][-1][1]()  # 核验范围，只排队原人工同步流程。
+    rules=plugin.get_data('episode_ranges')[base]
+    assert rules==[{'start':1,'end':24,'subject_id':'100'},{'start':25,'end':48,'subject_id':'200'}]
+    assert base not in plugin.get_data('archive')
+    assert len(plugin.get_data('pending'))==2
+    for episode,subject,start,end in [(1,'100',1,24),(24,'100',1,24),(25,'200',25,48),(26,'200',25,48),(48,'200',25,48)]:
+        payload={**record,'episode':episode}
+        key=plugin._routing_key(payload)
+        assert plugin._manual_subject(key)==subject
+        assert (payload['episode_start'],payload['episode_end'])==(start,end)
+    assert len(plugin.get_data('corrections'))==1
+    plugin._write_douban.assert_not_called()
+    plugin._migrate_work_records()
+    assert len(plugin.get_data('pending'))==2 and not plugin._work_conflicts
+
+
+@pytest.mark.parametrize('count,kind,end', [(0,'TV',''),(24,'MOV',''),(24,'TV',50)])
+def test_invalid_split_preserves_original_records(runtime,count,kind,end):
+    plugin,key,record,result=split_setup(runtime,count=count,kind=kind,end=end)
+    assert result['success']
+    runtime[3][-1][1]()
+    assert plugin.get_data('archive')=={key:record}
+    assert not plugin.get_data('episode_ranges')
+    assert plugin.get_data('episode_range_jobs')[key]['state']=='failed'
+    plugin._write_douban.assert_not_called()
+
+
+@pytest.mark.parametrize('start,end', [(0,24),(-1,24),(25,24),(25,10001),('25.5',''),(25,'bad')])
+def test_invalid_split_boundaries_rejected(runtime,start,end):
+    _,_,_,result=split_setup(runtime,start=start,end=end)
+    assert not result['success']
+
+
+def test_gap_does_not_fall_back_to_whole_season_matching(runtime):
+    plugin,key,record,result=split_setup(runtime)
+    runtime[3][-1][1]()
+    record.update(episode=49,media_type='TV')
+    plugin._match_subject=Mock(side_effect=AssertionError('no guessing outside ranges'))
+    plugin._sync_item_original(record)
+    pending=plugin.get_data('pending')
+    gap=next(r for r in pending.values() if r.get('range_unmapped'))
+    assert gap['episode']==49 and not gap['subject_id']
+    plugin._write_douban.assert_not_called()
+
+
+def test_split_progress_counts_second_half_relative_episodes_and_peers(runtime):
+    items=[{'IndexNumber':i} for i in range(1,49)]
+    plugin,records,readers,states=cross_setup(runtime,season=2,expected=24,a_items=items,b_items=items,
+        a_state={i:i<=26 for i in range(1,49)},b_state={i:False for i in range(1,49)})
+    for record in records.values():record.update(episode_start=25,episode_end=48,episode=26)
+    plugin.save_data('archive',records)
+    result=plugin._tv_completion(records['a'],readers['a'],'200')
+    assert result['episodes']==list(range(1,25)) and result['played']==[1,2] and not result['complete']
+    states['b']={i:i>=27 for i in range(1,49)}
+    result=plugin._tv_completion(records['a'],readers['a'],'200')
+    assert result['complete'] and result['played']==list(range(1,25))
+    states['a'][26]=False
+    assert not plugin._tv_completion(records['a'],readers['a'],'200')['complete']
+
+
+def test_split_progress_incomplete_library_or_wrong_total_cannot_complete(runtime):
+    items=[{'IndexNumber':i} for i in range(25,48)]
+    plugin,records,readers,states=cross_setup(runtime,season=2,expected=24,a_items=items,b_items=items,
+        a_state={i:True for i in range(25,48)},b_state={i:True for i in range(25,48)})
+    for record in records.values():record.update(episode_start=25,episode_end=48)
+    plugin.save_data('archive',records)
+    assert not plugin._tv_completion(records['a'],readers['a'],'200')['complete']
+    plugin._subject_episode_count.return_value=23
+    result=plugin._tv_completion(records['a'],readers['a'],'200')
+    assert not result['complete'] and not result['known']
+
+
+def test_range_fields_survive_pending_archive_roundtrip(runtime):
+    plugin=runtime[0]
+    payload={'title':'剧集','media_type':'TV','season':2,'episode':26,'episode_start':25,'episode_end':48}
+    plugin._save_pending('split',payload,'后半部',2,'TV','do','200')
+    record=plugin.get_data('pending')['split']
+    assert record['episode_start']==25 and record['episode_end']==48
+    plugin._move_pending_to_archive('split',record)
+    assert plugin.get_data('archive')['split']['episode_start']==25
+    plugin._save_archive('new',payload,'后半部','200',2,'TV','do','后半部')
+    assert plugin.get_data('archive')['new']['episode_end']==48
+
+
+def test_range_correction_then_next_episode_reuses_subject(runtime,monkeypatch):
+    plugin,base,record,result=split_setup(runtime)
+    runtime[3][-1][1]()
+    client=fake_client(monkeypatch,runtime[1],kind='TV')
+    plugin._reader=Mock()
+    plugin._tv_completion=Mock(return_value={'complete':False,'known':True,'episodes':list(range(1,25)),
+        'played':[1],'expected':24,'servers':['mp-server']})
+    plugin._write_douban=Mock(return_value=True)
+    runtime[3][-1][1]()
+    key=plugin._range_key(base,25,48)
+    assert plugin.get_data('archive')[key]['subject_id']=='200'
+    assert plugin.get_data('archive')[key]['episode_start']==25
+    assert not plugin.get_data('corrections')
+    next_episode={**record,'episode':26,'media_type':'TV'}
+    plugin._match_subject=Mock(side_effect=AssertionError('reuse manual segment'))
+    plugin._sync_item_original(next_episode)
+    assert plugin.get_data('archive')[key]['subject_id']=='200'
+    assert plugin.get_data('archive')[key]['episode']==26
+    assert len(plugin.get_data('pending'))==1  # 前半段仍保留独立待同步记录。
+    client.remove_status.assert_not_called()
+
+
+def test_range_rename_keeps_rule_server_scope(runtime):
+    plugin,base,record,result=split_setup(runtime)
+    runtime[3][-1][1]()
+    plugin._rename_direct_records('mp-server','renamed')
+    payload={**record,'server_name':'renamed','episode':26}
+    key=plugin._routing_key(payload)
+    assert key.endswith('@renamed') and plugin._manual_subject(key)=='200'
+
+
+def test_range_reload_cancels_old_validation_without_new_writes(runtime):
+    plugin,key,record,result=split_setup(runtime)
+    old=runtime[3][-1][1]
+    plugin._init_episode_ranges()
+    old()
+    assert plugin.get_data('archive')=={key:record}
+    assert not plugin.get_data('episode_ranges')
+    assert plugin.get_data('episode_range_jobs')[key]['state']=='failed'
+
+
+def test_split_does_not_borrow_first_half_from_unsplit_peer(runtime):
+    items=[{'IndexNumber':i} for i in range(1,49)]
+    plugin,records,readers,states=cross_setup(runtime,season=2,expected=24,a_items=items,b_items=items,
+        a_state={i:False for i in range(1,49)},b_state={i:True for i in range(1,49)})
+    records['a'].update(episode_start=25,episode_end=48,episode=26)
+    plugin.save_data('archive',records)
+    result=plugin._tv_completion(records['a'],readers['a'],'200')
+    assert result['played']==[] and not result['complete']

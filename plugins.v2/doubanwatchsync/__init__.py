@@ -79,7 +79,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
     plugin_name = "豆瓣观看同步"
     plugin_desc = "将在看、看完状态同步到豆瓣书影音档案；支持多媒体服务器路由、独立档案与重试队列。"
     plugin_icon = "https://raw.githubusercontent.com/gken6/MoviePilot-Plugins/main/icons/doubanwatchsync.svg"
-    plugin_version = "2.3.12"
+    plugin_version = "2.3.13"
     plugin_author = "gken6"
     author_url = "https://github.com/gken6"
     plugin_config_prefix = "doubanwatchsync_"
@@ -700,6 +700,10 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
         episode = self._to_int(payload.get("episode"), 0, 0)
         server_name = str(payload.get("server_name") or "")
         key = self._routing_key(payload)
+        if payload.get("range_unmapped"):
+            payload["subject_error"] = "当前集数尚未设置分段豆瓣编号，请手动匹配"
+            self._save_pending(key, payload, title, season, "TV", "do")
+            return
 
         reader = self._reader(server_name, username=str(payload.get("user_name") or "") or None, user_id=self._user_id_for(str(payload.get("user_name") or "") or None, server_name))
         subject_id = self._manual_subject(key)
@@ -789,7 +793,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 record = (self.get_data(_KEY_PENDING) or {}).get(key)
                 if not isinstance(record, dict):
                     continue
-                if self._manual_guard(key) or not self._direct_record_allowed(record):
+                if record.get("range_unmapped") or self._manual_guard(key) or not self._direct_record_allowed(record):
                     continue
                 if not isinstance(record, dict):
                     continue
@@ -1017,6 +1021,9 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 "episode": self._to_int(payload.get("episode"), 0, 0),
                 "source_media_type": payload.get("source_media_type") or payload.get("media_type") or media_type,
                 "douban_type": payload.get("douban_type") or "",
+                "episode_start": payload.get("episode_start"),
+                "episode_end": payload.get("episode_end"),
+                "range_unmapped": bool(payload.get("range_unmapped")),
                 "work_episodes": list(payload.get("work_episodes") or []),
                 "watched_episodes": list(payload.get("watched_episodes") or []),
                 "expected_episodes": int(payload.get("expected_episodes") or 0),
@@ -1080,6 +1087,9 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 "episode": self._to_int(payload.get("episode"), 0, 0),
                 "source_media_type": payload.get("source_media_type") or payload.get("media_type") or media_type,
                 "douban_type": payload.get("douban_type") or "",
+                "episode_start": payload.get("episode_start"),
+                "episode_end": payload.get("episode_end"),
+                "range_unmapped": bool(payload.get("range_unmapped")),
                 "work_episodes": list(payload.get("work_episodes") or []),
                 "watched_episodes": list(payload.get("watched_episodes") or []),
                 "expected_episodes": int(payload.get("expected_episodes") or 0),
@@ -1115,6 +1125,8 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 "episode": record.get("episode") or 0,
                 "source_media_type": record.get("source_media_type") or record.get("type") or "",
                 "douban_type": record.get("douban_type") or "",
+                "episode_start": record.get("episode_start"),
+                "episode_end": record.get("episode_end"),
                 "work_episodes": list(record.get("work_episodes") or []),
                 "watched_episodes": list(record.get("watched_episodes") or []),
                 "expected_episodes": int(record.get("expected_episodes") or 0),

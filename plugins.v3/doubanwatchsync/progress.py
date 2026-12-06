@@ -92,11 +92,17 @@ def tv_completion(plugin, payload, reader, subject_id=""):
         if not episodes:
             return None
         state = plugin._play_state_of_any_user(series, season, str(record.get("server_name") or ""))
-        state = {index: state[index] for index in episodes if isinstance(state.get(index), bool)}
+        start, end = int(record.get("episode_start") or 0), int(record.get("episode_end") or 0)
+        if start and end:
+            episodes = [i for i in episodes if start <= i <= end]
+            state = {i - start + 1: state[i] for i in episodes if isinstance(state.get(i), bool)}
+            episodes = [i - start + 1 for i in episodes]
+        else:
+            state = {index: state[index] for index in episodes if isinstance(state.get(index), bool)}
         if not episodes or not state:
             return None
         return {"server": str(record.get("server_name") or ""), "reader": source_reader,
-                "series": series, "episodes": episodes, "state": state}
+                "series": series, "episodes": episodes, "state": state, "range_length": end - start + 1 if start and end else 0}
 
     try:
         primary = read({**payload, "episode": episode}, reader)
@@ -122,6 +128,11 @@ def tv_completion(plugin, payload, reader, subject_id=""):
         except Exception:
             unavailable = True
 
+    if any(source["range_length"] for source in sources):
+        # 未分段的旧整季记录不能给已分段条目提供含糊的集号证据。
+        scoped = [source for source in sources if source["range_length"] or len(source["episodes"]) == expected]
+        unavailable = unavailable or len(scoped) != len(sources)
+        sources = scoped
     unavailable = unavailable or any(len(source["state"]) < len(source["episodes"]) for source in sources)
     if not sources:
         return {"complete": False, "known": False, "episodes": [], "played": [], "expected": expected, "servers": []}
@@ -156,12 +167,14 @@ def tv_completion(plugin, payload, reader, subject_id=""):
     enough = bool(expected and len(episodes) >= expected)
     if season > 0 and expected:
         enough = enough and set(range(1, expected + 1)).issubset(episodes)
+    range_valid = all(not source["range_length"] or source["range_length"] == expected for source in sources)
+    enough = enough and range_valid
     coverage = bool(episodes and enough and all(index in merged for index in episodes))
     complete = bool(coverage and len(played) == len(episodes))
     incomplete = bool(episodes and (any(merged.get(index) is False for index in episodes) or (expected and not enough)))
     # An unavailable peer can hold the missing watched episodes. Do not use a
     # partial read to downgrade a previously completed work.
-    known = complete or bool(not unavailable and (coverage or incomplete))
+    known = complete or bool(range_valid and not unavailable and (coverage or incomplete))
     return {"complete": complete, "known": known, "episodes": episodes, "played": played,
             "expected": expected, "servers": sorted({source["server"] for source in sources if source["server"]})}
 

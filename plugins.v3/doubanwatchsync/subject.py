@@ -6,9 +6,10 @@ import time
 
 from .episodes import work_title
 from .matching import IdentifierMatching
+from .ranges import EpisodeRanges
 
 
-class SubjectRouting(IdentifierMatching):
+class SubjectRouting(EpisodeRanges, IdentifierMatching):
     @staticmethod
     def _source_kind(record):
         value = str(record.get("source_media_type") or record.get("media_type") or record.get("type") or "")
@@ -21,6 +22,9 @@ class SubjectRouting(IdentifierMatching):
         return base + ("@" + server if server else "")
 
     def _routing_key(self, record):
+        ranged = self._route_range(record)
+        if ranged:
+            return ranged
         if self._source_kind(record) == "TV" and int(record.get("episode") or 0) > 0:
             exact = self._movie_episode_key(record)
             if any(exact in (self.get_data(bucket) or {}) for bucket in
@@ -50,6 +54,8 @@ class SubjectRouting(IdentifierMatching):
         return dict(saved) if saved.get("media_type") in {"MOV", "TV"} else None
 
     def _bind_subject_kind(self, key, record, kind):
+        if record.get("episode_start") and kind != "TV":
+            raise ValueError("分段匹配必须对应豆瓣剧集条目")
         source = self._source_kind(record)
         result = {**record, "source_media_type": source, "douban_type": kind}
         if kind == "MOV":

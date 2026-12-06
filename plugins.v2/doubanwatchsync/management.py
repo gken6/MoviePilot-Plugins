@@ -46,6 +46,8 @@ class WatchManagement:
                 records.update(stores[bucket])
             groups = {}
             for old, record in records.items():
+                if record.get("episode_start") or record.get("range_unmapped"):
+                    continue
                 if not str(record.get("type") or "").startswith(("TV", "电视剧")):
                     continue
                 title = record.get("source_title") or record.get("title") or ""
@@ -166,6 +168,7 @@ class WatchManagement:
         return "vue", "frontend/dist/assets"
 
     def _management_init(self, config: dict) -> None:
+        self._init_episode_ranges()
         self._defer_old_type_failures()
         self._migrate_work_records()
         self._clear_inferred_totals()
@@ -243,6 +246,7 @@ class WatchManagement:
             servers = [self._public_server(item) for item in (self.get_data(SERVERS) or {}).values()]
             corrections = copy.deepcopy(self.get_data(CORRECTIONS) or {})
             ignored = copy.deepcopy(self.get_data(IGNORED) or {})
+            range_jobs = copy.deepcopy(self.get_data("episode_range_jobs") or {})
             overrides = copy.deepcopy(self.get_data(OVERRIDES) or {})
             archive = copy.deepcopy(self.get_data("archive") or {})
             pending = copy.deepcopy(self.get_data("pending") or {})
@@ -251,7 +255,7 @@ class WatchManagement:
         def rows(mapping):
             result = []
             for key, record in mapping.items():
-                operation = corrections.get(key) or {}
+                operation = range_jobs.get(self._range_base(record)) or corrections.get(key) or {}
                 image = str(record.get("image") or "")
                 poster = ""
                 if image and DoubanClient.is_public_image_url(image):
@@ -264,6 +268,7 @@ class WatchManagement:
                                "processing": operation.get("state") == "running",
                                "needs_cleanup": bool(operation.get("cleanup_ids")),
                                "target_id": operation.get("subject_id", ""),
+                               "range_job_start": operation.get("start"), "range_job_end": operation.get("end"),
                                "target_status": (operation.get("record") or {}).get("status", "")})
             return sorted(result, key=lambda row: row.get("timestamp", ""), reverse=True)
         result = {"servers": servers, "archive": rows(archive), "pending": rows(pending),
@@ -479,6 +484,11 @@ class WatchManagement:
         self.save_data("poll", {key: value for key, value in poll.items() if not key.startswith(f"direct|{name}|")})
 
     def _rename_direct_records(self, old: str, new: str) -> None:
+        ranges = copy.deepcopy(self.get_data("episode_ranges") or {})
+        for key in list(ranges):
+            if key.endswith("@" + old):
+                ranges[key[:-len(old)] + new] = ranges.pop(key)
+        self.save_data("episode_ranges", ranges)
         for store in ("archive", "pending", IGNORED, OVERRIDES, CORRECTIONS):
             records = copy.deepcopy(self.get_data(store) or {})
             for key in list(records):
@@ -499,12 +509,16 @@ class WatchManagement:
 
     def api_match(self, data: dict = Body(...)) -> dict:
         """人工指定豆瓣编号或排除无条目内容，保存意图后异步同步。"""
+        if "episode_start" in data and data.get("action", "sync") == "sync":
+            return self.api_range_match(data)
         key = str(data.get("key") or "")
         action = str(data.get("action") or "sync")
         with self._lock:
             record, store = self._record_for_key(key)
             if not record:
                 return {"success": False, "message": "记录已不存在，请刷新列表"}
+            if ((self.get_data("episode_range_jobs") or {}).get(self._range_base(record)) or {}).get("state") == "running":
+                return {"success": False, "message": "该剧季正在设置分段，请稍后再试"}
             corrections = copy.deepcopy(self.get_data(CORRECTIONS) or {})
             if (corrections.get(key) or {}).get("state") == "running":
                 return {"success": False, "message": "这条记录正在处理，请稍后再试"}
@@ -549,6 +563,12 @@ class WatchManagement:
                     if requested not in allowed:
                         return {"success": False, "message": "请选择有效状态：影片只能选看过，剧集可选在看或看过"}
                     record = {**record, "status": requested}
+                if action == "sync" and record.get("episode_start"):
+                    ranges = copy.deepcopy(self.get_data("episode_ranges") or {})
+                    for rule in ranges.get(self._range_base(record), []):
+                        if rule["start"] == record["episode_start"] and rule["end"] == record["episode_end"]:
+                            rule["subject_id"] = subject
+                    self.save_data("episode_ranges", ranges)
                 old_operation = corrections.get(key) or {}
                 cleanup = list(old_operation.get("cleanup_ids") or [])
                 old_subject = str(record.get("subject_id") or "") if store == "archive" else ""
@@ -636,7 +656,7 @@ class WatchManagement:
                                    "server_name": record.get("server_name", ""), "user_name": record.get("user_name", ""),
                                    "title": record.get("source_title") or record.get("title") or "", "direct_id": record.get("direct_id") or "",
                                    "source_media_type": record.get("source_media_type") or record.get("type") or "",
-                                   "douban_type": media_type}
+                                   "douban_type": media_type, "episode_start": record.get("episode_start"), "episode_end": record.get("episode_end")}
                         if completion is not None:
                             payload.update(progress_fields(completion))
                         title = str(detail.get("title") or record.get("subject_name") or record.get("title") or key)
@@ -685,10 +705,18 @@ class WatchManagement:
 
     def _manual_guard(self, key: str) -> bool:
         override = (self.get_data(OVERRIDES) or {}).get(key) or {}
-        return bool(override.get("ignore") or key in getattr(self, "_work_conflicts", set()) or key in (self.get_data(CORRECTIONS) or {}))
+        range_job = ((self.get_data("episode_range_jobs") or {}).get(self._range_base((self._record_for_key(key)[0] or {}))) or {})
+        return bool(range_job.get("state") == "running" or override.get("ignore") or key in getattr(self, "_work_conflicts", set()) or key in (self.get_data(CORRECTIONS) or {}))
 
     def _manual_subject(self, key: str) -> str:
-        return str(((self.get_data(OVERRIDES) or {}).get(key) or {}).get("subject_id") or "")
+        subject = str(((self.get_data(OVERRIDES) or {}).get(key) or {}).get("subject_id") or "")
+        if subject:
+            return subject
+        for base, rules in (self.get_data("episode_ranges") or {}).items():
+            for rule in rules:
+                if key == self._range_key(base, rule["start"], rule["end"]):
+                    return str(rule["subject_id"])
+        return ""
 
     def retry_management(self) -> None:
         """重试人工修正任务和失败直连登录，停用的服务器不访问。"""

@@ -229,7 +229,7 @@ export const Config = defineComponent({
 export const Page = defineComponent({
   props: ['api', 'pluginId', 'showSwitch'], emits: ['close', 'switch', 'layout'],
   setup(props, { emit }) {
-    const state = useManagement(props), tab = ref('archive'), search = ref(''), page = ref(1), selected = ref(null), mode = ref('sync'), subject = ref(''), interest = ref('collect'), error = ref(''), saving = ref(false);
+    const state = useManagement(props), tab = ref('archive'), search = ref(''), page = ref(1), selected = ref(null), mode = ref('sync'), subject = ref(''), interest = ref('collect'), error = ref(''), saving = ref(false), ranged = ref(false), rangeStart = ref(''), rangeEnd = ref('');
     const statusNames = { do: '在看', collect: '看过' };
     const statusOptions = record => /^(TV|电视剧)/.test(record?.type || '') ? ['do', 'collect'] : ['collect'];
     const names = { archive: '已同步', pending: '待同步', unmatched: '无条目' };
@@ -239,6 +239,7 @@ export const Page = defineComponent({
     watch(filtered, value => { page.value = Math.min(page.value, Math.max(1, Math.ceil(value.length / 15))); });
     onMounted(() => emit('layout', { maxWidth: '76rem' }));
     function edit(record) {
+      ranged.value = !!(record.range_job_start || record.episode_start); rangeStart.value = String(record.range_job_start || record.episode_start || record.episode || 1); rangeEnd.value = (record.range_job_start ? record.range_job_end : record.episode_end) ? String(record.range_job_start ? record.range_job_end : record.episode_end) : '';
       selected.value = record; subject.value = record.target_id || record.subject_id || ''; mode.value = 'sync'; error.value = '';
       const current = record.target_status || record.status;
       interest.value = statusOptions(record).includes(current) ? current : 'collect';
@@ -246,8 +247,9 @@ export const Page = defineComponent({
     async function submit() {
       if (saving.value) return;
       if (mode.value === 'sync' && !/^[0-9]{1,15}$/.test(subject.value.trim())) { error.value = '请填写豆瓣页面中的数字编号'; return; }
+      if (ranged.value && (!/^[1-9]\d*$/.test(rangeStart.value) || rangeEnd.value && (!/^[1-9]\d*$/.test(rangeEnd.value) || +rangeEnd.value < +rangeStart.value))) { error.value = '请填写正确的起止集数'; return; }
       saving.value = true;
-      if (await state.mutate('match', { key: selected.value.key, action: mode.value, subject_id: subject.value.trim(), status: interest.value })) selected.value = null;
+      if (await state.mutate('match', { key: selected.value.key, action: mode.value, subject_id: subject.value.trim(), status: interest.value, ...(mode.value === 'sync' && ranged.value ? { episode_start: rangeStart.value, episode_end: rangeEnd.value } : {}) })) selected.value = null;
       else error.value = state.message.value;
       saving.value = false;
     }
@@ -267,11 +269,11 @@ export const Page = defineComponent({
             h('span', record.type === 'TV' ? '电视剧' : record.type === 'MOV' ? '电影' : record.type), /^(TV|电视剧)/.test(record.type || '') && record.season ? h('span', `第${record.season}季`) : null,
             record.expected_episodes ? h('span', `${(record.progress_servers || []).length > 1 ? '合并已看' : '已看'} ${(record.watched_episodes || []).length}/${record.expected_episodes} 集`) : /^(TV|电视剧)/.test(record.type || '') ? h('span', '总集数待获取') : null,
             h('span', record.server_name || '媒体服务器'), (record.progress_servers || []).length > 1 ? h('span', { title: record.progress_servers.join('、') }, `${record.progress_servers.length} 台服务器合并进度`) : null, statusNames[record.status] ? h('span', { class: record.status === 'collect' ? 'dw-text-good' : '' }, statusNames[record.status]) : null,
-            record.manual ? h('span', '手动匹配') : null,
+            record.manual ? h('span', '手动匹配') : null, record.episode_start ? h('span', `源 E${record.episode_start}–E${record.episode_end}`) : null,
           ]), record.subject_id ? h('a', { href: `https://movie.douban.com/subject/${record.subject_id}/`, target: '_blank', rel: 'noopener noreferrer', class: 'dw-subject-link' }, `豆瓣 ${record.subject_id} · ${record.subject_name || record.title}`) : h('span', { class: 'dw-subtle' }, tab.value === 'unmatched' ? '已设为无条目' : '尚未匹配豆瓣条目'),
           record.operation ? h('small', { class: ['dw-operation', !record.processing && 'dw-text-error'] }, [record.processing ? h('i', { class: 'dw-spinner' }) : null, record.operation]) : null]),
           h('div', { class: 'dw-record-actions' }, [
-            record.operation && !record.processing ? button(record.needs_cleanup ? '重试修正' : '重试', () => state.mutate('match', { action: 'retry', key: record.key })) : null,
+            record.operation && !record.processing ? button(record.needs_cleanup ? '重试修正' : '重试', () => state.mutate('match', record.range_job_start ? { action: 'sync', key: record.key, subject_id: record.target_id, episode_start: record.range_job_start, episode_end: record.range_job_end || '' } : { action: 'retry', key: record.key })) : null,
             button(tab.value === 'unmatched' ? '指定编号' : '修正 / 重新同步', () => edit(record), { disabled: record.processing }),
             tab.value === 'unmatched' ? button('移回待同步', () => state.mutate('match', { action: 'restore', key: record.key }), { disabled: record.processing }) : null,
           ]),
@@ -284,14 +286,19 @@ export const Page = defineComponent({
           h('div', { class: 'dw-section-head' }, [h('h3', '修正豆瓣匹配'), button('关闭匹配窗口', () => selected.value = null, { icon: 'close', disabled: saving.value })]),
           h('strong', { class: 'dw-dialog-title' }, selected.value.source_title || selected.value.title),
           h('div', { class: 'dw-choice' }, [button('指定豆瓣编号', () => mode.value = 'sync', { primary: mode.value === 'sync' }), button('无条目', () => mode.value = 'ignore', { primary: mode.value === 'ignore' })]),
+          mode.value === 'sync' && /^(TV|电视剧)/.test(selected.value.source_media_type || selected.value.type || '') && +selected.value.season > 0 ? h('div', { class: 'dw-range-controls' }, [
+            h('label', { class: 'dw-range-toggle' }, [h('input', { type: 'checkbox', checked: ranged.value, 'aria-label': '按集数分段匹配', onChange: event => { ranged.value = event.target.checked; } }), '按集数分段匹配']),
+            ranged.value ? h('div', { class: 'dw-range-fields' }, [field('起始集（Emby）', rangeStart.value, value => rangeStart.value = value, { type: 'number' }), field('结束集（Emby）', rangeEnd.value, value => rangeEnd.value = value, { type: 'number', placeholder: '留空按豆瓣总集数计算' })]) : null,
+            ranged.value ? h('p', { class: 'dw-subtle' }, '例如起始集 25、豆瓣共 24 集，将匹配 E25–E48；E26 计为该条目第 2 集。只同步本段，其他条目的标记保留。') : null,
+          ]) : null,
           mode.value === 'sync' ? h('div', [field('豆瓣编号', subject.value, value => subject.value = value, { placeholder: '例如 1292052', enter: submit }),
             h('span', { class: 'dw-subtle' }, '同步到豆瓣的状态'),
             statusOptions(selected.value).length > 1 ? h('p', { class: 'dw-subtle' }, '最终按豆瓣条目类型处理：影片仅同步看过；剧集按各服务器合并后的逐集进度判断。S00 中的影片只绑定当前单集。') : null,
             h('div', { class: 'dw-choice', role: 'group', 'aria-label': '同步状态' }, statusOptions(selected.value).map(value => button(statusNames[value], () => interest.value = value, { primary: interest.value === value }))),
             /^\d+$/.test(subject.value) ? h('a', { class: 'dw-preview-link', href: `https://movie.douban.com/subject/${subject.value}/`, target: '_blank', rel: 'noopener noreferrer' }, '查看对应豆瓣条目 ↗') : null,
-            h('p', { class: 'dw-subtle' }, selected.value.subject_id && selected.value.subject_id !== subject.value ? `会将新条目标记为“${statusNames[interest.value]}”，并撤销原编号 ${selected.value.subject_id} 的错误标记；未完成会保留待处理提示。` : `将重新向豆瓣提交“${statusNames[interest.value]}”状态。`)]) : h('p', { class: 'dw-subtle' }, '停止自动匹配并移入“无条目”。若原来已同步，也会撤销旧条目的错误标记。以后可以随时恢复。'),
+            h('p', { class: 'dw-subtle' }, ranged.value ? '核对条目后保存本段匹配并同步，后续集数自动复用。未覆盖的集数暂停自动匹配。' : selected.value.subject_id && selected.value.subject_id !== subject.value ? `会将新条目标记为“${statusNames[interest.value]}”，并撤销原编号 ${selected.value.subject_id} 的错误标记；未完成会保留待处理提示。` : `将重新向豆瓣提交“${statusNames[interest.value]}”状态。`)]) : h('p', { class: 'dw-subtle' }, '停止自动匹配并移入“无条目”。若原来已同步，也会撤销旧条目的错误标记。以后可以随时恢复。'),
           error.value ? h('p', { role: 'alert', class: 'dw-text-error' }, error.value) : null,
-          h('div', { class: 'dw-dialog-actions' }, [button('取消', () => selected.value = null, { disabled: saving.value }), button(saving.value ? '正在提交…' : mode.value === 'ignore' ? '设为无条目' : '重新同步', submit, { primary: true, disabled: saving.value })]),
+          h('div', { class: 'dw-dialog-actions' }, [button('取消', () => selected.value = null, { disabled: saving.value }), button(saving.value ? '正在提交…' : mode.value === 'ignore' ? '设为无条目' : ranged.value ? '保存分段并同步' : '重新同步', submit, { primary: true, disabled: saving.value })]),
         ])]) : null,
     ]);
   }
