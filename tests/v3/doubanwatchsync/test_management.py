@@ -2981,3 +2981,99 @@ def test_split_does_not_borrow_first_half_from_unsplit_peer(runtime):
     plugin.save_data('archive',records)
     result=plugin._tv_completion(records['a'],readers['a'],'200')
     assert result['played']==[] and not result['complete']
+
+
+def failed_split_operation(record):
+    return {'id':'old-failed','state':'failed','record':copy.deepcopy(record),'action':'sync',
+            'subject_id':'200','cleanup_ids':['100'],'new_synced':True,'message':'旧标记待撤销'}
+
+
+def test_failed_cleanup_no_longer_blocks_new_range_and_preserves_first_subject(runtime):
+    plugin,key,record,result=split_setup(runtime)
+    record['subject_id']='200'
+    plugin.save_data('archive',{key:record})
+    plugin.save_data('manual_matches',{key:{'subject_id':'200'}})
+    op=failed_split_operation(record)
+    plugin.save_data('corrections',{key:op})
+    # 模拟原来失败任务定时重试：分段核验期间不能继续执行撤销。
+    plugin._apply_correction=Mock(side_effect=AssertionError('old cleanup must not execute'))
+    plugin._run_correction(key)
+    runtime[3][-1][1]()
+    rules=plugin.get_data('episode_ranges')[key]
+    assert rules==[{'start':1,'end':24,'subject_id':'100'},{'start':25,'end':48,'subject_id':'200'}]
+    assert key not in plugin.get_data('corrections')
+    backups=[v for k,v in plugin.data.items() if k.startswith('episode_range_backup_')]
+    assert backups[-1]['stores']['corrections'][key]==op
+    plugin._write_douban.assert_not_called()
+
+
+def test_failed_correction_allowed_at_range_submission(runtime):
+    plugin,key,record,result=split_setup(runtime)
+    plugin.save_data('episode_range_jobs',{})
+    plugin.save_data('corrections',{key:failed_split_operation(record)})
+    result=plugin.api_match({'key':key,'subject_id':'200','episode_start':25})
+    assert result['success']
+
+
+def test_running_correction_still_blocks_range(runtime):
+    plugin,key,record,result=split_setup(runtime)
+    plugin.save_data('episode_range_jobs',{})
+    op=failed_split_operation(record);op['state']='running'
+    plugin.save_data('corrections',{key:op})
+    assert not plugin.api_match({'key':key,'subject_id':'200','episode_start':25})['success']
+
+
+def test_failed_range_validation_keeps_old_cleanup_and_binding(runtime):
+    plugin,key,record,result=split_setup(runtime,kind='MOV')
+    op=failed_split_operation(record)
+    plugin.save_data('corrections',{key:op})
+    runtime[3][-1][1]()
+    assert plugin.get_data('corrections')[key]==op
+    assert plugin.get_data('archive')=={key:record}
+    assert not plugin.get_data('episode_ranges')
+
+
+def test_cancel_failed_cleanup_is_local_and_retains_first_subject_for_later_split(runtime):
+    plugin,key,record,result=split_setup(runtime)
+    plugin.save_data('episode_range_jobs',{})
+    record['subject_id']='200'
+    plugin.save_data('archive',{key:record})
+    plugin.save_data('corrections',{key:failed_split_operation(record)})
+    assert plugin.api_match({'key':key,'action':'cancel'})['success']
+    assert not plugin.get_data('corrections')
+    assert plugin.get_data('archive')=={key:record}
+    assert plugin.get_data('cancelled_corrections')
+    plugin._run_correction(key)
+    plugin._write_douban.assert_not_called()
+    assert plugin.api_match({'key':key,'subject_id':'200','episode_start':25})['success']
+    runtime[3][-1][1]()
+    assert plugin.get_data('episode_ranges')[key][0]['subject_id']=='100'
+
+
+def test_cancel_running_task_is_rejected(runtime):
+    plugin,key,record,result=split_setup(runtime)
+    plugin.save_data('episode_range_jobs',{})
+    op=failed_split_operation(record);op['state']='running'
+    plugin.save_data('corrections',{key:op})
+    assert not plugin.api_match({'key':key,'action':'cancel'})['success']
+    assert plugin.get_data('corrections')[key]==op
+
+
+def test_management_offers_cancel_for_failed_correction_only(runtime):
+    plugin,key,record,result=split_setup(runtime)
+    plugin.save_data('episode_range_jobs',{})
+    plugin.save_data('corrections',{key:failed_split_operation(record)})
+    row=next(r for r in plugin.api_management()['archive'] if r['key']==key)
+    assert row['can_cancel'] and not row['processing']
+    plugin.data['corrections'][key]['state']='running'
+    assert not next(r for r in plugin.api_management()['archive'] if r['key']==key)['can_cancel']
+
+
+def test_cancel_stale_operation_id_keeps_newer_intent(runtime):
+    plugin,key,record,result=split_setup(runtime)
+    plugin.save_data('episode_range_jobs',{})
+    op=failed_split_operation(record)
+    plugin.save_data('corrections',{key:op})
+    assert not plugin.api_match({'key':key,'action':'cancel','expected_id':'superseded-id'})['success']
+    assert plugin.get_data('corrections')[key]==op
+    plugin._write_douban.assert_not_called()

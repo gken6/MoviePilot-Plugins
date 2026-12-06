@@ -266,6 +266,8 @@ class WatchManagement:
                                "manual": bool((overrides.get(key) or {}).get("subject_id")),
                                "operation": operation.get("message") or record.get("error") or "",
                                "processing": operation.get("state") == "running",
+                               "can_cancel": bool(operation) and operation.get("state") == "failed",
+                               "operation_id": operation.get("id"),
                                "needs_cleanup": bool(operation.get("cleanup_ids")),
                                "target_id": operation.get("subject_id", ""),
                                "range_job_start": operation.get("start"), "range_job_end": operation.get("end"),
@@ -513,7 +515,7 @@ class WatchManagement:
             return self.api_range_match(data)
         key = str(data.get("key") or "")
         action = str(data.get("action") or "sync")
-        with self._lock:
+        with self._sync_lock, self._lock:
             record, store = self._record_for_key(key)
             if not record:
                 return {"success": False, "message": "记录已不存在，请刷新列表"}
@@ -522,6 +524,31 @@ class WatchManagement:
             corrections = copy.deepcopy(self.get_data(CORRECTIONS) or {})
             if (corrections.get(key) or {}).get("state") == "running":
                 return {"success": False, "message": "这条记录正在处理，请稍后再试"}
+            if action == "cancel":
+                operation = corrections.get(key)
+                base = self._range_base(record)
+                jobs = copy.deepcopy(self.get_data("episode_range_jobs") or {})
+                range_job = jobs.get(base)
+                if data.get("expected_id") and str(data["expected_id"]) != str((range_job or operation or {}).get("id") or ""):
+                    return {"success": False, "message": "任务已改变，请刷新后重试"}
+                if not operation and not range_job:
+                    return {"success": False, "message": "没有可取消的修正任务，请刷新列表"}
+                cancelled = copy.deepcopy(self.get_data("cancelled_corrections") or {})
+                cancelled[uuid.uuid4().hex] = {"key": key, "correction": operation, "range_job": range_job, "time": now()}
+                self.save_data("cancelled_corrections", cancelled)
+                corrections.pop(key, None)
+                jobs.pop(base, None)
+                self.save_data(CORRECTIONS, corrections)
+                self.save_data("episode_range_jobs", jobs)
+                if operation and operation.get("action") == "sync":
+                    overrides = copy.deepcopy(self.get_data(OVERRIDES) or {})
+                    if record.get("subject_id"):
+                        overrides[key] = {"subject_id": str(record["subject_id"]), "ignore": False}
+                    else:
+                        overrides.pop(key, None)
+                    self.save_data(OVERRIDES, overrides)
+                self._clear_record_poll(record)
+                return {"success": True, "message": "已取消旧修正，不改动豆瓣标记；可以重新设置分段"}
             overrides = copy.deepcopy(self.get_data(OVERRIDES) or {})
             ignored = copy.deepcopy(self.get_data(IGNORED) or {})
             if action == "restore":
@@ -762,6 +789,17 @@ class WatchManagement:
 
     def _run_correction(self, key: str) -> None:
         with self._sync_lock, self._get_record_lock(key):
+            with self._lock:
+                operations = dict(self.get_data(CORRECTIONS) or {})
+                operation = operations.get(key)
+                if not operation:
+                    return
+                base = self._range_base(operation.get("record") or {})
+                if ((self.get_data("episode_range_jobs") or {}).get(base) or {}).get("state") == "running":
+                    return  # 新分段核验期间，旧的失败任务不再自动重试或删除标记。
+                operation["state"] = "running"
+                operations[key] = operation
+                self.save_data(CORRECTIONS, operations)
             self._apply_correction(key)
 
     def _direct_emby_sessions(self, config: dict) -> list:

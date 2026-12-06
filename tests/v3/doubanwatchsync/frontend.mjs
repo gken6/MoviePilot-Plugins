@@ -100,5 +100,10 @@ assert.equal(flatten(splitPage()).find(n=>n.props['aria-label']==='起始集（E
 flatten(splitPage()).find(n=>n.props['aria-label']==='豆瓣编号').props.onInput({target:{value:'200'}});
 await flatten(splitPage()).find(n=>n.props['aria-label']==='保存分段并同步').props.onClick();
 assert.equal(segmentWrites[0].episode_start,'25');assert.equal(segmentWrites[0].episode_end,'');assert.equal(segmentWrites[0].subject_id,'200');
+const cancelWrites=[];
+const cancelPage=Page.setup({api:{get:async()=>({servers:[],archive:[{key:'old',title:'show',type:'TV',operation:'旧标记待撤销',can_cancel:true,processing:false}],pending:[],unmatched:[]}),post:async(path,body)=>{cancelWrites.push(body);return {success:true,data:{success:true}};}}},{emit:()=>{}});
+for(const fn of mounted.splice(0))await fn();
+await flatten(cancelPage()).find(n=>n.props['aria-label']==='取消旧修正').props.onClick();
+assert.deepEqual(cancelWrites[0],{action:'cancel',key:'old'});
 for(const fn of unmounted)fn();
 console.log('前端配置、登录、海报、跨服务器合并进度和仪表盘刷新：通过');

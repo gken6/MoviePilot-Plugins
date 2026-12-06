@@ -91,8 +91,8 @@ class EpisodeRanges:
             jobs = dict(self.get_data(JOBS) or {})
             if (jobs.get(base) or {}).get("state") == "running":
                 return {"success": False, "message": "该剧季正在设置分段，请稍后再试"}
-            if any(self._range_base(op.get("record") or {}) == base for op in (self.get_data("corrections") or {}).values()):
-                return {"success": False, "message": "请先完成该剧季已有的修正任务"}
+            if any(op.get("state") == "running" and self._range_base(op.get("record") or {}) == base for op in (self.get_data("corrections") or {}).values()):
+                return {"success": False, "message": "该剧季的修正正在执行，请稍后提交分段"}
             job = {"id": uuid.uuid4().hex, "epoch": self._range_epoch, "state": "running", "message": "正在核对分段条目", "record": record,
                    "key": key, "start": start, "end": end, "subject_id": subject}
             jobs[base] = job
@@ -156,7 +156,16 @@ class EpisodeRanges:
                         if rule["end"] > end:
                             rules.append({**rule, "start": end + 1})
                 original = job["record"]
-                old_subject = str((stores["manual_matches"].get(base) or original).get("subject_id") or "")
+                old_subject = str((stores["archive"].get(base) or original).get("subject_id") or "")
+                if old_subject == job["subject_id"]:
+                    # 已写入新编号但旧标记撤销失败时，旧编号仅用于保留前段，不再执行撤销。
+                    cancelled = [entry.get("correction") for entry in (self.get_data("cancelled_corrections") or {}).values()
+                                 if entry.get("correction") and self._range_base(entry["correction"].get("record") or {}) == base]
+                    prior_operations = list(stores["corrections"].values()) + cancelled[-1:]
+                    prior = {str(subject) for operation in prior_operations
+                             if self._range_base(operation.get("record") or {}) == base
+                             for subject in operation.get("cleanup_ids", []) if str(subject) != job["subject_id"]}
+                    old_subject = next(iter(prior)) if len(prior) == 1 else ""
                 if not previous and job["start"] > 1 and old_subject and old_subject != job["subject_id"]:
                     rules.append({"start": 1, "end": job["start"] - 1, "subject_id": old_subject})
                 rules.append({"start": job["start"], "end": end, "subject_id": job["subject_id"]})
@@ -165,8 +174,8 @@ class EpisodeRanges:
                 self.save_data("episode_range_backup_" + job["id"], {"stores": stores, "rules": rules_map})
                 affected = {key for bucket in BUCKETS for key, rec in stores[bucket].items()
                             if self._range_base(rec.get("record", rec)) == base}
-                if any(key in stores["corrections"] for key in affected):
-                    raise ValueError("该剧季正在修正，请稍后重试")
+                if any((stores["corrections"].get(key) or {}).get("state") == "running" for key in affected):
+                    raise ValueError("该剧季的修正正在执行，请稍后提交分段")
                 for bucket in BUCKETS:
                     for key in affected:
                         stores[bucket].pop(key, None)

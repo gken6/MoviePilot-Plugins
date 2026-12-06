@@ -273,6 +273,7 @@ export const Page = defineComponent({
           ]), record.subject_id ? h('a', { href: `https://movie.douban.com/subject/${record.subject_id}/`, target: '_blank', rel: 'noopener noreferrer', class: 'dw-subject-link' }, `豆瓣 ${record.subject_id} · ${record.subject_name || record.title}`) : h('span', { class: 'dw-subtle' }, tab.value === 'unmatched' ? '已设为无条目' : '尚未匹配豆瓣条目'),
           record.operation ? h('small', { class: ['dw-operation', !record.processing && 'dw-text-error'] }, [record.processing ? h('i', { class: 'dw-spinner' }) : null, record.operation]) : null]),
           h('div', { class: 'dw-record-actions' }, [
+            record.can_cancel ? button('取消旧修正', () => state.mutate('match', { action: 'cancel', key: record.key, ...(record.operation_id ? { expected_id: record.operation_id } : {}) })) : null,
             record.operation && !record.processing ? button(record.needs_cleanup ? '重试修正' : '重试', () => state.mutate('match', record.range_job_start ? { action: 'sync', key: record.key, subject_id: record.target_id, episode_start: record.range_job_start, episode_end: record.range_job_end || '' } : { action: 'retry', key: record.key })) : null,
             button(tab.value === 'unmatched' ? '指定编号' : '修正 / 重新同步', () => edit(record), { disabled: record.processing }),
             tab.value === 'unmatched' ? button('移回待同步', () => state.mutate('match', { action: 'restore', key: record.key }), { disabled: record.processing }) : null,

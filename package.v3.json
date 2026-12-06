@@ -2,7 +2,7 @@
   "DoubanWatchSync": {
     "name": "豆瓣观看同步",
     "description": "将观看状态同步到豆瓣，支持独立直连 Emby、多服务器管理、人工匹配与无条目排除。",
-    "version": "2.3.13",
+    "version": "2.3.14",
     "author": "gken6",
     "level": 1,
     "icon": "https://raw.githubusercontent.com/gken6/MoviePilot-Plugins/main/icons/doubanwatchsync.svg",
@@ -11,6 +11,7 @@
     "plugin_schema_version": 1,
     "release": false,
     "history": {
+      "2.3.14": "修复旧标记撤销失败阻塞分段：核验通过后替代失败任务，保留前段条目；增加取消旧修正，防止旧任务重试覆盖新分段。",
       "2.3.13": "支持同季按源集数范围匹配多个豆瓣条目，读取豆瓣集数推导结束集，后续集数自动复用并独立累计观看进度。",
       "2.3.12": "豆瓣 Cookie 重新获取并验证成功、神医助手同步并回读确认后，通过 MP 发送独立通知。",
       "2.3.11": "新增神医助手 Cookie 同步：独立设置 Emby 地址及管理员账号密码；有效新 Cookie 自动同步，也可手动同步，后台执行并回读确认。",
