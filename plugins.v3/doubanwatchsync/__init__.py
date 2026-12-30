@@ -33,7 +33,7 @@ try:  # 包内相对导入，兼容宿主重建实例的命名空间
     from .doubanclient import DoubanClient
     from .management import WatchManagement
     from .episodes import work_title
-    from .progress import tv_completion, progress_fields, subject_records
+    from .progress import tv_completion, progress_fields, subject_records, retain_last_progress, series_episodes
     from .mediaserver import MediaServerReader
 except Exception:  # pragma: no cover - 极端加载路径兜底
     from app.plugins.doubanwatchsync.subject import SubjectRouting
@@ -41,7 +41,7 @@ except Exception:  # pragma: no cover - 极端加载路径兜底
     from app.plugins.doubanwatchsync.doubanclient import DoubanClient
     from app.plugins.doubanwatchsync.management import WatchManagement
     from app.plugins.doubanwatchsync.episodes import work_title
-    from app.plugins.doubanwatchsync.progress import tv_completion, progress_fields, subject_records
+    from app.plugins.doubanwatchsync.progress import tv_completion, progress_fields, subject_records, retain_last_progress, series_episodes
     from app.plugins.doubanwatchsync.mediaserver import MediaServerReader
 
 # 播放开始事件：开播那一刻先记一条「在看」
@@ -79,7 +79,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
     plugin_name = "豆瓣观看同步"
     plugin_desc = "将在看、看完状态同步到豆瓣书影音档案；支持多媒体服务器路由、独立档案与重试队列。"
     plugin_icon = "https://raw.githubusercontent.com/gken6/MoviePilot-Plugins/main/icons/doubanwatchsync.svg"
-    plugin_version = "2.3.15"
+    plugin_version = "2.3.16"
     plugin_author = "gken6"
     author_url = "https://github.com/gken6"
     plugin_config_prefix = "doubanwatchsync_"
@@ -293,18 +293,21 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
             try:
                 server_name = self._record_server(record)
                 entry["server_name"] = server_name or ""
+                if server_name is None:
+                    entry["result"] = "未指定来源服务器，跳过诊断"
+                    report["items"].append(entry)
+                    continue
                 reader = self._reader(server_name)
-                series_id = reader.search_series(entry["title"], self._to_int(record.get("season"), 0, 0))
+                season = self._to_int(record.get("season"), 0, 0)
+                series_id, episodes, _ = series_episodes(reader, record, season, str(record.get("subject_id") or ""))
                 entry["series_id"] = series_id or ""
-                if not series_id:
+                if not episodes:
                     entry["candidates"] = reader.build_title_candidates(
                         entry["title"], self._to_int(record.get("season"), 0, 0))
                     entry["result"] = "未搜索到剧集条目"
                     report["items"].append(entry)
                     continue
 
-                season = self._to_int(record.get("season"), 0, 0)
-                episodes = reader.get_season_episodes(series_id, season)
                 entry["episodes_count"] = len(episodes)
                 entry["episodes"] = episodes[:60]
 
@@ -315,12 +318,15 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 entry["users"] = self._target_users()
                 if not state:
                     entry["result"] = "未读取到任何集"
-                elif all(state.values()):
-                    entry["result"] = "整季已看完，应升级为看过"
+                elif not record.get("expected_episodes") or record.get("episode_start"):
+                    entry["result"] = "已读取播放状态，需按豆瓣总集数和分段规则判断"
+                elif (all(state.get(i) is True for i in episodes)
+                      and set(range(1, int(record["expected_episodes"]) + 1)).issubset(episodes)):
+                    entry["result"] = "已确认全部集数看过"
                 else:
                     entry["result"] = "存在未看完的集，保持在看"
             except Exception as error:
-                entry["result"] = f"异常：{type(error).__name__}: {error}"
+                entry["result"] = f"异常：{type(error).__name__}"
             report["items"].append(entry)
 
         self.save_data(_KEY_DIAG, report)
@@ -715,6 +721,13 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
         subject_name = title
         if subject_id:
             payload["match_method"] = "manual"
+            if season > 0 and media_type == "TV" and not payload.get("match_metadata"):
+                metadata = reader.get_match_metadata(str(payload.get("item_id") or ""), "TV", season, episode)
+                if isinstance(metadata, dict) and metadata.get("scope") == "series":
+                    payload["match_metadata"] = metadata
+                else:
+                    previous = (self.get_data(_KEY_ARCHIVE) or {}).get(key) or {}
+                    payload["match_metadata"] = previous.get("match_metadata") or {}
         else:
             subject_name, subject_id = self._match_subject(payload, reader)
         client = DoubanClient(cookie=self._load_cookie())
@@ -870,7 +883,8 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                         self._pending_failed(key, record, "播放进度读取不完整，保留原看过状态，请稍后重试")
                         return
                     record.update({name: payload.get(name) for name in
-                                   ("work_episodes", "watched_episodes", "expected_episodes", "progress_servers")})
+                                   ("work_episodes", "watched_episodes", "expected_episodes", "progress_servers",
+                                    "progress_unavailable", "item_id")})
                     record["status"] = status
                 if not self._enabled or not self._direct_record_allowed(record) or (job and job not in self._pending_retries.values()):
                     return
@@ -949,7 +963,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                     reader = self._reader(server_name)
                     series_id = reader.get_series_id(str(record.get("item_id") or "")) or reader.search_series(title, season)
                     step["series_id"] = series_id or ""
-                    if not series_id:
+                    if not series_id and not (season > 0 and record.get("match_metadata")):
                         step["result"] = "媒体服务器未搜到该剧集"
                         logger.warn(f"{title} 在媒体服务器中未找到对应剧集，跳过")
                         summary["skipped"] += 1
@@ -986,6 +1000,8 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                             continue
                         target_status = "collect" if completion["complete"] else "do"
                         progress = progress_fields(completion)
+                        if progress.get("item_id"):
+                            step["series_id"] = record["item_id"] = progress["item_id"]
                     progress.update(douban_type=kind, source_media_type=self._source_kind(record),
                                     type="电视剧" if kind == "TV" else "电影")
                     if record.get("status") == target_status:
@@ -1052,6 +1068,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
         """写入已同步档案。"""
         with self._lock:
             archive = dict(self.get_data(_KEY_ARCHIVE) or {})
+            previous = archive.get(key)
             archive[key] = {
                 "title": display,
                 "subject_name": subject_name,
@@ -1071,16 +1088,18 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 "watched_episodes": list(payload.get("watched_episodes") or []),
                 "expected_episodes": int(payload.get("expected_episodes") or 0),
                 "progress_servers": list(payload.get("progress_servers") or []),
+                "progress_unavailable": bool(payload.get("progress_unavailable")),
                 "type": "电视剧" if media_type == "TV" else "电影",
                 "status": status,
                 "image": image or payload.get("image") or "",
                 "server_name": payload.get("server_name") or "",
                 "user_name": payload.get("user_name") or "",
                 "item_id": payload.get("item_id") or "",
-                "source_title": work_title(payload.get("title") or display) if media_type == "TV" else payload.get("title") or display,
+                "source_title": work_title(payload.get("source_title") or payload.get("title") or display) if media_type == "TV" else payload.get("title") or display,
                 "direct_id": payload.get("direct_id") or "",
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
+            retain_last_progress(archive[key], previous)
             self._share_archive_progress(archive, key, synced=True)
             self.save_data(_KEY_ARCHIVE, archive)
 
@@ -1137,13 +1156,14 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 "watched_episodes": list(payload.get("watched_episodes") or []),
                 "expected_episodes": int(payload.get("expected_episodes") or 0),
                 "progress_servers": list(payload.get("progress_servers") or []),
+                "progress_unavailable": bool(payload.get("progress_unavailable")),
                 "type": media_type,
                 "status": status,
                 "image": payload.get("image") or "",
                 "server_name": payload.get("server_name") or "",
                 "item_id": payload.get("item_id") or "",
                 "user_name": payload.get("user_name") or "",
-                "source_title": work_title(payload.get("title") or subject_name) if media_type == "TV" else payload.get("title") or subject_name,
+                "source_title": work_title(payload.get("source_title") or payload.get("title") or subject_name) if media_type == "TV" else payload.get("title") or subject_name,
                 "direct_id": payload.get("direct_id") or "",
                 "event": payload.get("event") or "",
                 "percentage": payload.get("percentage"),
@@ -1160,6 +1180,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
             self.save_data(_KEY_PENDING, pending)
 
             archive = dict(self.get_data(_KEY_ARCHIVE) or {})
+            previous = archive.get(key)
             archive[key] = {
                 "title": record.get("display") or key,
                 "subject_name": record.get("subject_name") or "",
@@ -1178,6 +1199,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 "watched_episodes": list(record.get("watched_episodes") or []),
                 "expected_episodes": int(record.get("expected_episodes") or 0),
                 "progress_servers": list(record.get("progress_servers") or []),
+                "progress_unavailable": bool(record.get("progress_unavailable")),
                 "type": "电视剧" if record.get("type") == "TV" else "电影",
                 "status": record.get("status") or "do",
                 "image": record.get("image") or "",
@@ -1188,6 +1210,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 "direct_id": record.get("direct_id") or "",
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
+            retain_last_progress(archive[key], previous)
             self._share_archive_progress(archive, key, synced=True)
             self.save_data(_KEY_ARCHIVE, archive)
 
@@ -1225,9 +1248,10 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
         for other, _ in subject_records(self, subject, int(record.get("season") or 0)):
             if other == key or other not in archive:
                 continue
-            for field in ("work_episodes", "watched_episodes", "expected_episodes", "progress_servers"):
-                if field in record:
-                    archive[other][field] = record[field]
+            if not record.get("progress_unavailable"):
+                for field in ("work_episodes", "watched_episodes", "expected_episodes", "progress_servers", "progress_unavailable"):
+                    if field in record:
+                        archive[other][field] = record[field]
             if synced:
                 archive[other]["status"] = record["status"]
 

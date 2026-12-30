@@ -8,6 +8,6 @@ import pytest
 root = Path(__file__).resolve().parents[3] / 'plugins.v3' / 'doubanwatchsync'
 os.environ['WATCHSYNC_TEST_ROOT'] = str(root)
 with tempfile.TemporaryDirectory(prefix='watchsync-tests-') as folder:
-    target = Path(folder) / 'test_management.py'
-    shutil.copyfile(Path(__file__).with_name('test_management.py'), target)
-    raise SystemExit(pytest.main([str(target), '-q', '--tb=short']))
+    for test in Path(__file__).parent.glob('test_*.py'):
+        shutil.copyfile(test, Path(folder) / test.name)
+    raise SystemExit(pytest.main([folder, '-q', '--tb=short']))

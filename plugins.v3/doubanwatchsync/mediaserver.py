@@ -389,6 +389,91 @@ class MediaServerReader:
                 candidates.append(extra)
         return candidates
 
+    def relocate_series(self, metadata: dict, titles: list, season: int) -> Optional[str]:
+        """旧条目失效时，仅凭原服务器上唯一、编号一致的剧集重新定位。"""
+        if (season <= 0 or not isinstance(metadata, dict)
+                or metadata.get("scope") not in (None, "", "series")
+                or metadata.get("media_type") not in (None, "", "TV")):
+            return None
+        expected = {}
+        for provider, pattern in (("tmdb", r"[1-9][0-9]*"), ("imdb", r"tt[0-9]+")):
+            value = str(metadata.get(provider + "_id") or "").strip().lower()
+            if re.fullmatch(pattern, value):
+                expected[provider] = value
+        if not expected:
+            return None
+        instance, _ = self._locate()
+        if not instance:
+            return None
+
+        # 不将编号搜索结果或首个同名结果直接当作命中。部分服务器会忽略筛选参数。
+        matches, conflicts, inspected = set(), set(), set()
+        limit = 25
+
+        def search(filters):
+            for query in filters:
+                response = self._get(instance, f"[HOST]emby/Users/[USER]/Items?{query}"
+                                     f"&IncludeItemTypes=Series&Recursive=true&Fields=ProviderIds"
+                                     f"&Limit={limit}&api_key=[APIKEY]")
+                rows = response.get("Items") if isinstance(response, dict) else None
+                if not isinstance(rows, list):
+                    continue
+                total = self._to_int(response.get("TotalRecordCount"))
+                # 不从截断的列表推断唯一性；未知总数时也不接受恰好满页的数据。
+                if (total is not None and total > len(rows)) or (total is None and len(rows) >= limit):
+                    # 旧服务可能完全忽略外部编号过滤，返回整库首页。仅当已返回的剧集
+                    # 均与查询编号无关时忽略此页，另走有界的名称搜索并再次核验。
+                    if query.startswith("AnyProviderIdEquals=") and rows:
+                        provider, value = query.split("=", 1)[1].split(".", 1)
+                        if all(isinstance(row, dict) and isinstance(row.get("ProviderIds"), dict)
+                               and not any(str(k).lower() == provider and str(v).strip().lower() == value
+                                           for k, v in row["ProviderIds"].items()) for row in rows):
+                            continue
+                    return False
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("Type") not in (None, "", "Series"):
+                        continue
+                    item_id = str(row.get("Id") or "").strip()
+                    if not re.fullmatch(r"[A-Za-z0-9_-]+", item_id):
+                        continue
+                    providers = row.get("ProviderIds")
+                    if (row.get("Type") != "Series" or not isinstance(providers, dict)
+                            or not any(str(k).lower() in expected and v for k, v in providers.items())):
+                        # 某些列表接口不带 ProviderIds。详情按编号缓存并限制请求数。
+                        inspected.add(item_id)
+                        if len(inspected) > 4:
+                            return False
+                        detail = self.get_item(item_id)
+                        if (detail.get("Type") != "Series" or str(detail.get("Id") or item_id) != item_id):
+                            continue
+                        providers = detail.get("ProviderIds")
+                    if not isinstance(providers, dict):
+                        continue
+                    for name, value in providers.items():
+                        name, value = str(name).lower(), str(value or "").strip().lower()
+                        if name in expected and value:
+                            if expected[name] == value:
+                                matches.add(item_id)
+                            else:
+                                conflicts.add(item_id)
+            return True
+
+        if not search(f"AnyProviderIdEquals={key}.{value}" for key, value in expected.items()):
+            return None
+        if not matches - conflicts:
+            # 老服务器可能不支持按外部编号查询。名称只用于召回，仍须核验外部编号。
+            names = []
+            for title in (metadata.get("title"), metadata.get("series_title"),
+                          metadata.get("original_title"), *(titles or [])):
+                original = str(title or "").strip()
+                for name in (original, re.sub(r"\s*[·•・]\s*", "", original)):
+                    if name and name not in names:
+                        names.append(name)
+            if not search("SearchTerm=" + quote(name, safe="") for name in names[:6]):
+                return None
+        unique = matches - conflicts
+        return next(iter(unique)) if len(unique) == 1 else None
+
     def search_series(self, title: str, season: int = 0) -> Optional[str]:
         """
         按标题搜索剧集条目，返回剧集 ID。
@@ -540,15 +625,22 @@ class MediaServerReader:
         return work_episodes(self.get_season_episode_items(series_id, season_no), season_no, title, episode_no)
 
     def get_season_play_state(self, series_id: str, season_no: int) -> Dict[int, bool]:
-        """缺失、缺少播放状态、任一重复版本未播放，都不算该集完成。"""
+        """缺集明确未播。缺少用户播放标记时省略该集，避免把未知进度当作零。"""
         state = {}
+        unknown = set()
         for item in self.get_season_episode_items(series_id, season_no):
             index = self._to_int(item.get("IndexNumber"))
             if index is None or index <= 0:
                 continue
-            played = not item.get("IsMissing", False) and (item.get("UserData") or {}).get("Played") is True
+            user_data = item.get("UserData")
+            played = user_data.get("Played") if isinstance(user_data, dict) else None
+            if item.get("IsMissing"):
+                played = False
+            if not isinstance(played, bool):
+                unknown.add(index)
+                continue
             state[index] = state.get(index, True) and played
-        return state
+        return {index: played for index, played in state.items() if index not in unknown}
 
     def get_playing_sessions(self) -> List[Dict[str, Any]]:
         """读取当前正在播放的会话列表。

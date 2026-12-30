@@ -64,31 +64,51 @@ def _special_mapping(reference, items):
     return {source: target for source, target in mapping.items() if target not in duplicates}
 
 
+def series_episodes(reader, record, season, subject_id):
+    """先查原条目。媒体库换号时只接受同一服务器的可核验剧集。"""
+    def scope(series_id):
+        if not series_id:
+            return []
+        data = reader.get_work_episodes(series_id, season, record.get("source_title") or record.get("title") or "",
+                                        int(record.get("episode") or 0))
+        return sorted({i for i in data.get("episodes") or [] if isinstance(i, int) and i > 0})
+
+    series = reader.get_series_id(str(record.get("item_id") or ""))
+    episodes = scope(series)
+    if episodes or season <= 0 or not subject_id:
+        return series, episodes, False
+
+    metadata = record.get("match_metadata") or {}
+    titles = [record.get("source_title"), metadata.get("title"), metadata.get("series_title"),
+              metadata.get("original_title"), record.get("subject_name"), record.get("title")]
+    if metadata.get("tmdb_id") or metadata.get("imdb_id"):
+        # 有快照时不允许用同名或整部剧的豆瓣编号绕过冲突检查。
+        candidate = reader.relocate_series(metadata, [name for name in titles if name], season)
+    else:
+        # 老档案没有外部标识时，沿用原来的豆瓣编号核对。
+        candidate = reader.search_series(str(record.get("subject_name") or record.get("title") or ""), season)
+        if candidate and reader.get_douban_id(candidate) != subject_id:
+            candidate = None
+    if candidate and candidate != series:
+        episodes = scope(candidate)
+        if episodes:
+            return candidate, episodes, True
+    return None, [], False
+
+
 def tv_completion(plugin, payload, reader, subject_id=""):
     season = plugin._to_int(payload.get("season"), 0, 0)
     episode = plugin._to_int(payload.get("episode"), 0, 0)
     server = str(payload.get("server_name") or "")
-    expected = plugin._subject_episode_count(subject_id) if subject_id else 0
+    if payload.get("_local_progress_only"):
+        expected = plugin._to_int(payload.get("expected_episodes"), 0, 0)
+    else:
+        expected = plugin._subject_episode_count(subject_id) if subject_id else 0
     sources = []
     unavailable = False
 
     def read(record, source_reader):
-        series = source_reader.get_series_id(str(record.get("item_id") or ""))
-        def work_scope(series_id):
-            if not series_id:
-                return []
-            scope = source_reader.get_work_episodes(series_id, season,
-                        str(record.get("source_title") or record.get("title") or ""), int(record.get("episode") or 0))
-            return sorted({index for index in scope.get("episodes") or [] if isinstance(index, int) and index > 0})
-        episodes = work_scope(series)
-        if not episodes and season > 0 and subject_id:
-            # A library rebuild can replace an old item ID. Re-locate only if
-            # the new series explicitly has the same scraped Douban identity.
-            candidate = source_reader.search_series(
-                str(record.get("subject_name") or record.get("title") or ""), season)
-            if candidate and source_reader.get_douban_id(candidate) == subject_id:
-                series = candidate
-                episodes = work_scope(series)
+        series, episodes, relocated = series_episodes(source_reader, record, season, subject_id)
         if not episodes:
             return None
         state = plugin._play_state_of_any_user(series, season, str(record.get("server_name") or ""))
@@ -102,7 +122,8 @@ def tv_completion(plugin, payload, reader, subject_id=""):
         if not episodes or not state:
             return None
         return {"server": str(record.get("server_name") or ""), "reader": source_reader,
-                "series": series, "episodes": episodes, "state": state, "range_length": end - start + 1 if start and end else 0}
+                "series": series, "episodes": episodes, "state": state, "relocated": relocated,
+                "range_length": end - start + 1 if start and end else 0}
 
     try:
         primary = read({**payload, "episode": episode}, reader)
@@ -175,10 +196,30 @@ def tv_completion(plugin, payload, reader, subject_id=""):
     # An unavailable peer can hold the missing watched episodes. Do not use a
     # partial read to downgrade a previously completed work.
     known = complete or bool(range_valid and not unavailable and (coverage or incomplete))
+    # 只保存当前来源的编号，其他服务器各自保留自己的条目 ID。
+    relocated = primary["series"] if primary and primary["relocated"] and primary in sources else ""
     return {"complete": complete, "known": known, "episodes": episodes, "played": played,
+            "relocated_id": relocated, "unavailable": unavailable and not complete,
             "expected": expected, "servers": sorted({source["server"] for source in sources if source["server"]})}
 
 
 def progress_fields(completion):
-    return {"work_episodes": completion["episodes"], "watched_episodes": completion["played"],
-            "expected_episodes": completion.get("expected", 0), "progress_servers": completion.get("servers", [])}
+    fields = {"work_episodes": completion["episodes"], "watched_episodes": completion["played"],
+              "expected_episodes": completion.get("expected", 0), "progress_servers": completion.get("servers", []),
+              "progress_unavailable": bool(not completion["episodes"] or completion.get("unavailable"))}
+    if completion.get("relocated_id"):
+        fields["item_id"] = completion["relocated_id"]
+    return fields
+
+
+def retain_last_progress(record, previous):
+    """暂时读不到进度时只保留该作品已确认的数据，不用作判定看过的依据。"""
+    if not previous or not record.get("progress_unavailable") or not previous.get("watched_episodes"):
+        return
+    if not record.get("subject_id") or any(record.get(name) != previous.get(name) for name in
+            ("subject_id", "season", "episode_start", "episode_end")):
+        return
+    if not set(previous["watched_episodes"]).issubset(record.get("watched_episodes") or []):
+        for name in ("work_episodes", "watched_episodes", "progress_servers"):
+            record[name] = list(previous.get(name) or [])
+        record["expected_episodes"] = record.get("expected_episodes") or previous.get("expected_episodes") or 0

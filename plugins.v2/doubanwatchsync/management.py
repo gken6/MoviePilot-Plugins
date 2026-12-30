@@ -122,20 +122,22 @@ class WatchManagement:
             for key in keys:
                 with self._lock:
                     record = copy.deepcopy((self.get_data("archive") or {}).get(key))
-                if not record or not self._direct_record_allowed(record):
+                if (not self._enabled or not record or self._manual_guard(key)
+                        or not self._direct_record_allowed(record)):
                     continue
                 try:
                     reader = self._reader(record.get("server_name"), username=record.get("user_name"))
                     completion = self._tv_completion(
-                        {**record, "title": record.get("source_title") or record.get("title") or ""},
+                        {**record, "title": record.get("source_title") or record.get("title") or "",
+                         "_local_progress_only": bool(record.get("expected_episodes"))},
                         reader, str(record.get("subject_id") or ""))
-                    if not completion.get("episodes"):
+                    if not completion.get("episodes") or completion.get("unavailable"):
                         continue
                     with self._lock:
                         archive = dict(self.get_data("archive") or {})
                         current = archive.get(key)
-                        if not current or any(current.get(field) != record.get(field) for field in
-                                              ("subject_id", "item_id", "episode", "timestamp")):
+                        if (not self._enabled or current != record or self._manual_guard(key)
+                                or not self._direct_record_allowed(record)):
                             continue
                         current.update(progress_fields(completion))
                         self._share_archive_progress(archive, key)
@@ -145,6 +147,24 @@ class WatchManagement:
                         self.save_data("work_progress_pending", sorted(pending))
                 except Exception as error:
                     logger.debug(f"读取合并作品进度失败：{type(error).__name__}")
+
+    def _missing_progress_keys(self) -> list:
+        """只在启用时补读没有有效分集进度的普通剧季，不触发重扫或豆瓣写入。"""
+        selected = self._selected_servers()
+        keys = []
+        for key, row in (self.get_data("archive") or {}).items():
+            server = row.get("server_name")
+            metadata = row.get("match_metadata") or {}
+            if (not server or (selected and server not in selected and not row.get("direct_id"))
+                    or not str(row.get("type") or "").startswith(("TV", "电视剧"))
+                    or not row.get("subject_id") or not row.get("expected_episodes")
+                    or self._to_int(row.get("season"), 0, 0) <= 0 or row.get("range_unmapped")
+                    or not (metadata.get("tmdb_id") or metadata.get("imdb_id"))
+                    or (not row.get("progress_unavailable") and (row.get("work_episodes") or row.get("watched_episodes")))
+                    or not self._direct_record_allowed(row) or self._manual_guard(key)):
+                continue
+            keys.append(key)
+        return keys
 
     def _queue_combined_progress(self) -> None:
         """升级时仅刷新已有跨服务器作品的本地进度，不自动提交豆瓣。"""
@@ -211,9 +231,10 @@ class WatchManagement:
             if self._enabled and operation.get("state") == "running" and not operation.get("manual_retry_only"):
                 self._queue_correction(key)
         self._queue_combined_progress()
-        progress_keys = self.get_data("work_progress_pending") or []
-        if progress_keys:
-            self._schedule_once("work_progress", lambda: self._refresh_work_progress(progress_keys), "读取合并作品观看进度", 1)
+        if self._enabled:
+            progress_keys = sorted(set(self.get_data("work_progress_pending") or []) | set(self._missing_progress_keys()))
+            if progress_keys:
+                self._schedule_once("work_progress", lambda: self._refresh_work_progress(progress_keys), "补齐本地观看进度", 1)
 
     def management_api(self) -> list:
         return [
@@ -734,6 +755,7 @@ class WatchManagement:
                                    "server_name": record.get("server_name", ""), "user_name": record.get("user_name", ""),
                                    "title": record.get("source_title") or record.get("title") or "", "direct_id": record.get("direct_id") or "",
                                    "source_media_type": record.get("source_media_type") or record.get("type") or "",
+                                   "match_metadata": record.get("match_metadata") or {}, "match_method": "manual",
                                    "douban_type": media_type, "episode_start": record.get("episode_start"), "episode_end": record.get("episode_end")}
                         if completion is not None:
                             payload.update(progress_fields(completion))
@@ -810,7 +832,45 @@ class WatchManagement:
         with self._lock:
             return self._record_locks.setdefault(key, threading.RLock())
 
+    def _restore_series_key(self, payload: dict) -> None:
+        """剧名排版发生变化时，核对原服务器的作品编号后沿用已保存的剧季键。"""
+        season = self._to_int(payload.get("season"), 0, 0)
+        server = payload.get("server_name")
+        if (not season or not server or not payload.get("item_id") or payload.get("source_title")
+                or self._source_kind(payload) != "TV"):
+            return
+        base = self._range_base(payload)
+        stores = [self.get_data(bucket) or {} for bucket in ("archive", "pending", IGNORED)]
+        if (any(base in rows for rows in stores) or base in (self.get_data(OVERRIDES) or {})
+                or base in (self.get_data("episode_ranges") or {})):
+            return
+        title = self._name_key(payload.get("title"), season)
+        candidates = []
+        for rows in stores:
+            for row in rows.values():
+                if (row.get("server_name") == server and row.get("season") == season and row.get("source_title")
+                        and row.get("match_metadata") and self._source_kind(row) == "TV"
+                        and self._name_key(row["source_title"], season) == title):
+                    candidates.append(row)
+        if not candidates:
+            return
+        reader = self._reader(server, username=payload.get("user_name"))
+        meta = reader.get_match_metadata(str(payload["item_id"]), "TV", season, int(payload.get("episode") or 0))
+        if not isinstance(meta, dict) or meta.get("scope") != "series" or meta.get("media_type") != "TV":
+            return
+        titles = set()
+        for row in candidates:
+            old = row["match_metadata"]
+            fields = [k for k in ("tmdb_id", "imdb_id") if old.get(k) and meta.get(k)]
+            if fields and all(str(old[k]).lower() == str(meta[k]).lower() for k in fields):
+                titles.add(row["source_title"])
+        if len(titles) == 1:
+            payload.update(source_title=titles.pop(), match_metadata=meta)
+
     def _sync_item(self, payload: dict) -> None:
+        if not self._enabled or not self._direct_record_allowed(payload):
+            return
+        self._restore_series_key(payload)
         key = self._routing_key(payload)
         with self._sync_lock, self._get_record_lock(key):
             if not self._enabled or self._manual_guard(key) or not self._direct_record_allowed(payload):

@@ -67,6 +67,22 @@ const unknownPage=Page.setup({api:{get:async()=>({servers:[],archive:[{key:'unkn
 for(const fn of mounted.splice(0))await fn();
 assert.ok(flatten(unknownPage()).some(n=>n.children==='总集数待获取'));
 
+for (const [progress, expected] of [
+  [{work_episodes:[], watched_episodes:[], progress_servers:[]}, '进度待获取 · 共 8 集'],
+  [{type:'TV'}, '进度待获取 · 共 8 集'],
+  [{work_episodes:[1,2]}, '进度待获取 · 共 8 集'],
+  [{work_episodes:[1,2], watched_episodes:[], progress_unavailable:true}, '进度待获取 · 共 8 集'],
+  [{work_episodes:[1,2], watched_episodes:[], progress_servers:['a']}, '已看 0/8 集'],
+  [{watched_episodes:[1,2]}, '已看 2/8 集'],
+  [{watched_episodes:[1,2], progress_unavailable:true}, '已看 2/8 集（上次记录）'],
+]) {
+  const record={key:'show',title:'剧集',type:'电视剧',episode:2,expected_episodes:8,...progress};
+  const page=Page.setup({api:{get:async()=>({servers:[],archive:[record],pending:[],unmatched:[]})}},{emit:()=>{}});
+  for(const fn of mounted.splice(0))await fn();
+  const labels=flatten(page()).filter(n=>n.type==='span' && /^(进度待获取|已看 )/.test(n.children));
+  assert.deepEqual(labels.map(n=>n.children),[expected]);
+}
+
 const combinedPage=Page.setup({api:{get:async()=>({servers:[],archive:[{key:'combined',title:'剧集',type:'TV',status:'collect',server_name:'a',expected_episodes:4,watched_episodes:[1,2,3,4],progress_servers:['a','b']}],pending:[],unmatched:[]})}},{emit:()=>{}});
 for(const fn of mounted.splice(0))await fn();
 assert.ok(flatten(combinedPage()).some(n=>n.type==='span'&&n.children==='合并已看 4/4 集'));
