@@ -105,5 +105,17 @@ const cancelPage=Page.setup({api:{get:async()=>({servers:[],archive:[{key:'old',
 for(const fn of mounted.splice(0))await fn();
 await flatten(cancelPage()).find(n=>n.props['aria-label']==='取消旧修正').props.onClick();
 assert.deepEqual(cancelWrites[0],{action:'cancel',key:'old'});
+const retryWrites=[];
+const retryPage=Page.setup({api:{get:async()=>({servers:[],archive:[],pending:[
+  {key:'pending',title:'待同步',type:'MOV',operation:''},
+  {key:'gap',title:'缺少分段',type:'TV',operation:'需设置分段',range_unmapped:true},
+  {key:'busy',title:'正在处理',type:'TV',operation:'正在匹配',processing:true},
+],unmatched:[]}),post:async(path,body)=>{retryWrites.push(body);return {success:true,data:{success:true}};}}},{emit:()=>{}});
+for(const fn of mounted.splice(0))await fn();
+flatten(retryPage()).find(n=>n.type==='button'&&n.children?.[0]==='待同步').props.onClick();
+const retryButtons=flatten(retryPage()).filter(n=>n.props['aria-label']==='重试');
+assert.equal(retryButtons.length,1);
+await retryButtons[0].props.onClick();
+assert.deepEqual(retryWrites,[{action:'retry',key:'pending',pending:true}]);
 for(const fn of unmounted)fn();
 console.log('前端配置、登录、海报、跨服务器合并进度和仪表盘刷新：通过');

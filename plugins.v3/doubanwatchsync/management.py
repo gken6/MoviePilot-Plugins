@@ -173,6 +173,8 @@ class WatchManagement:
         self._migrate_work_records()
         self._clear_inferred_totals()
         with self._lock:
+            # 单条重试随当前实例失效，重载后不主动重放用户操作。
+            self._pending_retries = {}
             stored = self.get_data(SERVERS)
             if stored is None:
                 accounts = {item["name"]: item for item in self._direct_account_configs()}
@@ -204,8 +206,9 @@ class WatchManagement:
         for identifier, item in records.items():
             if item.get("enabled", True) and (not item.get("token") or item.get("movies") is None):
                 self._queue_server_check(identifier)
+        # 重载只恢复中断的任务，失败的修正继续由现有定时任务或用户重试。
         for key, operation in (self.get_data(CORRECTIONS) or {}).items():
-            if not operation.get("manual_retry_only"):
+            if self._enabled and operation.get("state") == "running" and not operation.get("manual_retry_only"):
                 self._queue_correction(key)
         self._queue_combined_progress()
         progress_keys = self.get_data("work_progress_pending") or []
@@ -250,12 +253,15 @@ class WatchManagement:
             overrides = copy.deepcopy(self.get_data(OVERRIDES) or {})
             archive = copy.deepcopy(self.get_data("archive") or {})
             pending = copy.deepcopy(self.get_data("pending") or {})
+            retries = set(self._pending_retries)
             images = dict(self.get_data("images") or {})
         missing_images = set()
         def rows(mapping):
             result = []
             for key, record in mapping.items():
                 operation = range_jobs.get(self._range_base(record)) or corrections.get(key) or {}
+                if not operation and mapping is pending and key in retries:
+                    operation = {"state": "running", "message": "正在重新匹配并同步"}
                 image = str(record.get("image") or "")
                 poster = ""
                 if image and DoubanClient.is_public_image_url(image):
@@ -517,6 +523,13 @@ class WatchManagement:
         action = str(data.get("action") or "sync")
         with self._sync_lock, self._lock:
             record, store = self._record_for_key(key)
+            if action == "retry":
+                # 档案和待同步可能同时保留同一作品的旧状态和最新播放事件。
+                pending = (self.get_data("pending") or {}).get(key)
+                if pending:
+                    record, store = copy.deepcopy(pending), "pending"
+                elif data.get("pending"):
+                    return {"success": False, "message": "待同步记录已改变，请刷新列表"}
             if not record:
                 return {"success": False, "message": "记录已不存在，请刷新列表"}
             if ((self.get_data("episode_range_jobs") or {}).get(self._range_base(record)) or {}).get("state") == "running":
@@ -566,6 +579,21 @@ class WatchManagement:
                 self._clear_record_poll(record)
                 return {"success": True, "message": "已移回待同步，将重新自动匹配"}
             if action == "retry" and not corrections.get(key):
+                if store == IGNORED:
+                    return {"success": False, "message": "请先移回待同步"}
+                if store == "pending":
+                    if not self._enabled or not self._direct_record_allowed(record):
+                        return {"success": False, "message": "插件或媒体服务器不可用，请检查连接后重试"}
+                    if record.get("range_unmapped"):
+                        return {"success": False, "message": "请先为当前集数设置分段匹配"}
+                    if self._manual_guard(key) or key in self._pending_retries:
+                        return {"success": False, "message": "该条目正在处理或已暂停自动匹配"}
+                    # 老版只保存了编号，没有自动匹配来源，仍沿用原有人工重试。
+                    if (not record.get("subject_id") or self._manual_subject(key)
+                            or record.get("match_method") or record.get("match_metadata")
+                            or record.get("match_imdb_candidates") or record.get("matched_imdb")
+                            or record.get("match_year")):
+                        return self._queue_pending_retry(key, record)
                 if not record.get("subject_id"):
                     return {"success": False, "message": "请先指定豆瓣编号"}
                 data = {**data, "subject_id": str(record["subject_id"])}
@@ -619,6 +647,29 @@ class WatchManagement:
             self.save_data(CORRECTIONS, corrections)
         self._queue_correction(key)
         return {"success": True, "message": "已提交", "queued": True}
+
+    def _queue_pending_retry(self, key: str, record: dict) -> dict:
+        """仅重试所选播放事件，不创建人工绑定，不触发其他条目或服务器的重试。"""
+        job = uuid.uuid4().hex
+        self._pending_retries[key] = job
+
+        def clear():
+            with self._lock:
+                if self._pending_retries.get(key) == job:
+                    self._pending_retries.pop(key)
+
+        def run():
+            try:
+                self._retry_pending_item(key, job=job, expected=record)
+            finally:
+                clear()
+
+        try:
+            self._schedule_once("pending_" + job, run, "重新匹配待同步条目", 1)
+        except Exception:
+            clear()
+            return {"success": False, "message": "重试任务未能排队，请稍后重试"}
+        return {"success": True, "message": "已提交单条重试", "queued": True}
 
     def _clear_record_poll(self, record: dict) -> None:
         server = str(record.get("server_name") or "")

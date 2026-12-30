@@ -3134,3 +3134,328 @@ def test_cancel_stale_operation_id_keeps_newer_intent(runtime):
     assert not plugin.api_match({'key':key,'action':'cancel','expected_id':'superseded-id'})['success']
     assert plugin.get_data('corrections')[key]==op
     plugin._write_douban.assert_not_called()
+
+
+def provider_client(runtime, monkeypatch, details):
+    mod = sys.modules[runtime[2].__name__ + '.matching']
+    client = Mock()
+    client.find_by_imdb.return_value = (None, None)
+    client.get_subject_info.side_effect = lambda subject, kind: details.get(subject)
+    client.search_candidates.return_value = []
+    monkeypatch.setattr(mod, 'DoubanClient', Mock(return_value=client))
+    return client
+
+
+@pytest.mark.parametrize('identity', [
+    {'imdb_id': 'tt100'}, {'original_title': 'The Mystery', 'year': 2021},
+    {'aliases': ['The Mystery'], 'year': '2021'}])
+def test_scraped_provider_is_verified_before_imdb_and_tmdb(runtime, monkeypatch, identity):
+    plugin = runtime[0]
+    client = provider_client(runtime, monkeypatch, {'123': dict(identity, title='谜团', media_type='MOV')})
+    reader = matching_reader(title='迷局', original_title='The Mystery', year=2021, scope='movie',
+                             media_type='MOV', imdb_id='tt100', tmdb_id='17', douban_id='123')
+    plugin._mp_douban_id = Mock(side_effect=AssertionError('already verified'))
+    payload = {'title':'迷局', 'media_type':'MOV'}
+    assert plugin._match_subject(payload, reader) == ('谜团', '123')
+    assert payload['match_method'] == 'emby_douban'
+    assert plugin._subject_detail(client, '123', 'MOV')['title'] == '谜团'
+    client.get_subject_info.assert_called_once_with('123', 'MOV')
+    client.find_by_imdb.assert_not_called()
+    client.search_candidates.assert_not_called()
+
+
+@pytest.mark.parametrize('wrong', [
+    {'media_type':'MOV'}, {'imdb_id':'tt999'}, {'year':1976}, {'title':'另一部作品'},
+    {'season_number':2}, {'media_type':''}])
+def test_scraped_conflict_continues_to_verified_imdb(runtime, monkeypatch, wrong):
+    plugin = runtime[0]
+    candidate = {'title':'旧城', 'media_type':'TV', 'year':2026, **wrong}
+    client = provider_client(runtime, monkeypatch, {'111':candidate})
+    client.find_by_imdb.return_value = ('旧城','222')
+    reader = matching_reader(title='旧城', year=2026, scope='series', imdb_id='tt100', douban_id='111')
+    payload = {'title':'旧城', 'media_type':'TV', 'season':1}
+    assert plugin._match_subject(payload, reader)[1] == '222'
+    assert payload['match_method'] == 'imdb'
+    assert not plugin.get_data('subject_details')
+
+
+@pytest.mark.parametrize('version', [2, 3])
+@pytest.mark.parametrize('kind,season', [('MOV',0),('TV',2)])
+def test_mp_identity_api_preserves_source_and_namespace(runtime, monkeypatch, version, kind, season):
+    convert = Mock(return_value={'id':123})
+    chain = types.SimpleNamespace(**{('convert_media_identity' if version == 3 else 'get_doubaninfo_by_tmdbid'):convert})
+    module = types.ModuleType('app.chain.media')
+    module.MediaChain = lambda: chain
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(sys.modules['app.schemas.types'], 'MediaType', types.SimpleNamespace(MOVIE='movie', TV='tv'), raising=False)
+    if version == 3:
+        monkeypatch.setattr(sys.modules['app.schemas.types'], 'MediaSource', types.SimpleNamespace(Douban='db', TMDB='tmdb'), raising=False)
+    assert runtime[0]._mp_douban_id('55', kind, season) == '123'
+    args = dict(mtype='movie' if kind=='MOV' else 'tv', season=season or None)
+    if version == 3:
+        convert.assert_called_once_with(media_source='tmdb', target_source='db', media_id='55', **args)
+    else:
+        convert.assert_called_once_with(tmdbid=55, **args)
+    convert.return_value = {'id':'tt123'}
+    assert not runtime[0]._mp_douban_id('55', kind, season)
+    convert.side_effect = RuntimeError('no connection')
+    assert not runtime[0]._mp_douban_id('55', kind, season)
+
+
+def test_mp_mapping_still_runs_when_tmdb_repeats_source_imdb(runtime, monkeypatch):
+    plugin = runtime[0]
+    client = provider_client(runtime, monkeypatch, {'200':dict(title='晚风',year=2021,media_type='MOV')})
+    plugin._mp_douban_id = Mock(return_value='200')
+    plugin._tmdb_imdb = Mock(return_value='tt100')
+    reader = matching_reader(title='晚风', year=2021, scope='movie', imdb_id='tt100', tmdb_id='888')
+    payload = dict(media_type='MOV', title='晚风')
+    assert plugin._match_subject(payload, reader)[1] == '200'
+    assert payload['match_method']=='mp_tmdb'
+    plugin._mp_douban_id.assert_called_once_with('888','MOV',0)
+    client.find_by_imdb.assert_called_once_with('tt100')
+    client.search_candidates.assert_not_called()
+
+
+def test_reject_first_season_from_all_three_id_sources(runtime, monkeypatch):
+    plugin = runtime[0]
+    details = {'100':dict(title='长篇动画', year=2004, media_type='TV', imdb_id='tt100'),
+               '101':dict(title='长篇动画 新篇', year=2022, media_type='TV', episodes_count=13)}
+    client = provider_client(runtime, monkeypatch, details)
+    client.find_by_imdb.return_value = ('长篇动画','100')
+    client.search_candidates.return_value = [dict(details['101'],subject_id='101')]
+    plugin._mp_douban_id = Mock(return_value='101')
+    plugin._tmdb_imdb = Mock(return_value='tt100')
+    plugin._season_year = Mock(return_value=2022)
+    reader = matching_reader(title='长篇动画', year=2004, scope='series', douban_id='100',
+                             imdb_id='tt100', tmdb_id='222', media_type='TV')
+    payload = dict(media_type='TV', title='长篇动画', season=2, episode=39)
+    assert plugin._match_subject(payload, reader) == (None, None)
+    assert '分段' in payload['subject_error']
+    assert plugin._auto_range_conflict(payload, dict(title='长篇动画 第二季',media_type='TV',episodes_count=13))
+    assert not plugin._auto_range_conflict(dict(payload,episode_start=27,episode_end=40,match_method='manual'), details['101'])
+
+
+def test_special_episode_skips_parent_conversion_even_if_tmdb_is_present(runtime, monkeypatch):
+    plugin = runtime[0]
+    client = provider_client(runtime, monkeypatch, {})
+    plugin._mp_douban_id = plugin._tmdb_imdb = Mock(side_effect=AssertionError('never map an episode as a series'))
+    payload = dict(media_type='TV', season=0, episode=2, title='主剧')
+    reader = matching_reader(scope='episode', title='特辑', year=2020, media_type='TV', tmdb_id='111')
+    assert plugin._match_subject(payload, reader)==(None,None)
+    assert client.search_candidates.called
+    assert plugin._match_subject(payload, matching_reader(scope='series',douban_id='111'))==(None,None)
+
+
+def test_wrong_year_type_and_duplicates_do_not_consume_detail_budget(runtime, monkeypatch):
+    plugin = runtime[0]
+    movie = dict(title='旧影', year=2020, media_type='MOV')
+    client = provider_client(runtime, monkeypatch, {'200':movie})
+    rows = [dict(movie,subject_id=str(i+1),year=1960+i) for i in range(17)]
+    rows += [dict(movie,subject_id='199',media_type='TV'),dict(movie,subject_id='200')]*3
+    client.search_candidates.return_value = rows
+    payload = dict(title='旧影',media_type='MOV')
+    assert plugin._match_by_title_year(payload,dict(title='旧影',year=2020))[1] == '200'
+    client.get_subject_info.assert_called_once_with('200','MOV')
+
+
+@pytest.mark.parametrize('alias,accepted', [('The Journey',True),('The Journey 2',False)])
+def test_aggregate_search_finds_detail_only_alias_without_accepting_partial_title(runtime, monkeypatch, alias, accepted):
+    api = Mock()
+    api.search.return_value = {'items':[
+        {'type_name':'图书','target':{'id':'901','title':'远行'}},
+        {'type_name':'电影','target':{'id':'902','title':'远行之初','year':'2001'}},
+        {'type_name':'电视剧','target_id':'903','target':{'title':'远行之初','extra':{'year':'2026'}}}]}
+    api.tv_search.side_effect = TimeoutError()
+    api.tv_detail.return_value = {'id':'903','title':'远行之初','type':'tv','year':'2026',
+                                  'aka':[alias], 'episodes_count':8}
+    module=types.ModuleType('app.modules.douban.apiv2')
+    module.DoubanApi=Mock(return_value=api)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    payload = dict(title='远行',media_type='TV',season=1,episode=2)
+    result=runtime[0]._match_by_title_year(payload,dict(title='远行',original_title='The Journey',year=2026))
+    assert result[1] == ('903' if accepted else None)
+    api.tv_detail.assert_called_once_with('903')
+    api.search.assert_any_call('远行')
+
+
+def test_same_year_same_name_does_not_hide_imdb_conflict(runtime, monkeypatch):
+    plugin = runtime[0]
+    details = {str(i): dict(title='迷途',year=2026,media_type='MOV',imdb_id='tt'+str(i)) for i in (100,200)}
+    client = provider_client(runtime, monkeypatch, details)
+    client.search_candidates.return_value = [dict(subject_id=k,title='迷途',year=2026) for k in details]
+    payload = dict(title='迷途',media_type='MOV')
+    assert plugin._match_by_title_year(payload,dict(year=2026,imdb_id='tt200'))[1] == '200'
+    assert plugin._match_by_title_year(payload,dict(year=2026,imdb_id='tt999'))[1] is None
+
+
+def test_network_failure_does_not_declare_no_subject(runtime, monkeypatch):
+    plugin = runtime[0]
+    client = provider_client(runtime,monkeypatch,{})
+    client.search_failed = True
+    payload = dict(title='晚风',media_type='MOV')
+    assert not plugin._match_by_title_year(payload,dict(year=2021))[1]
+    assert '暂时不可用' in payload['subject_error']
+    client.search_candidates.return_value = [dict(subject_id='2',title='晚风',year=2021)]
+    assert not plugin._match_by_title_year(payload,dict(year=2021))[1]
+    assert '详情' in payload['subject_error']
+
+
+def test_movie_start_without_match_is_not_a_failed_watch(runtime):
+    plugin = runtime[0]
+    plugin._match_subject = Mock(side_effect=AssertionError('skip opening event'))
+    plugin._write_douban = Mock()
+    plugin._sync_item_original(dict(title='晚风',media_type='MOV',event='PlaybackStart',percentage=3))
+    assert not plugin.get_data('pending')
+    plugin._write_douban.assert_not_called()
+
+
+def test_reload_does_not_resubmit_failed_correction_or_pending_marks(runtime):
+    plugin = runtime[0]
+    failed = {'state':'failed','record':{'title':'电影','type':'MOV'},'cleanup_ids':['300'],'new_synced':True}
+    plugin.save_data('corrections',{'old': failed})
+    plugin.save_data('pending',{'pending': {'type':'MOV','title':'新片','error':'尚未确认豆瓣编号'}})
+    plugin._queue_correction = Mock()
+    plugin.retry_pending = Mock()
+    plugin.init_plugin({'enabled': True})
+    plugin._queue_correction.assert_not_called()
+    plugin.retry_pending.assert_not_called()
+    assert plugin.get_data('corrections') == {'old': failed}
+    assert plugin.get_data('pending')['pending']['title'] == '新片'
+
+
+def test_pending_episode_beyond_douban_total_waits_for_range(runtime):
+    plugin = runtime[0]
+    record = dict(title='长剧',type='TV',season=2,episode=39,status='do',error='旧错误')
+    plugin.save_data('pending',{'item':record})
+    plugin._reader = Mock()
+    plugin._match_subject = Mock(return_value=('长剧 第二季','200'))
+    plugin._subject_detail = Mock(return_value={'media_type':'TV','title':'长剧 第二季','episodes_count':13})
+    plugin._write_douban = Mock()
+    plugin._retry_pending_item('item')
+    plugin._write_douban.assert_not_called()
+    pending=plugin.get_data('pending')['item']
+    assert not pending['subject_id'] and pending['subject_name']=='长剧'
+    assert '分段' in pending['error']
+
+
+def single_retry_case(runtime, **overrides):
+    """模拟一个匹配失败的观看事件和一条不应被点击重试影响的待同步记录。"""
+    plugin, _, _, queued = runtime
+    key = '影片@mp-server'
+    record = dict(title='影片', source_title='影片', server_name='mp-server', type='MOV',
+                  status='collect', event='PlaybackStop', item_id='current', subject_id='',
+                  match_method='', error='旧错误', timestamp='2026-12-27 12:00:00')
+    record.update(overrides)
+    plugin.save_data('pending', {key: record, 'other': dict(record, item_id='other')})
+    plugin.retry_management = Mock()
+    plugin._fill_missing_images = Mock()
+    plugin._reader = Mock()
+    def match(payload, reader):
+        payload.update(match_method='emby_douban', match_metadata={'douban_id': '200'},
+                       matched_imdb='tt12345', match_year=2021)
+        return '影片', '200'
+    plugin._match_subject = Mock(side_effect=match)
+    plugin._subject_detail = Mock(return_value={'title': '影片', 'media_type': 'MOV',
+                                                'image': 'https://img.example.test/poster.jpg'})
+    plugin._write_douban = Mock(return_value=True)
+    return plugin, queued, {'action': 'retry', 'key': key, 'pending': True}
+
+
+@pytest.mark.parametrize('previous', [{}, {'subject_id': '100', 'match_method': 'imdb'},
+                                     {'subject_id': '100', 'match_metadata': {'imdb_id': 'tt100'}}])
+def test_single_retry_auto_matches_only_selected_row_and_retains_evidence(runtime, previous):
+    plugin, queued, request = single_retry_case(runtime, **previous)
+    key = request['key']
+    archive_record(plugin, key)
+    other = plugin.get_data('pending')['other']
+    assert plugin.api_match(request)['queued']
+    assert next(r for r in plugin.api_management()['pending'] if r['key'] == key)['processing']
+    assert not plugin.api_management()['archive'][0]['processing']
+    assert not plugin.api_match(request)['success']
+    plugin._match_subject.assert_not_called()
+    queued[-1][1]()
+    plugin._match_subject.assert_called_once()
+    assert plugin._match_subject.call_args.args[0]['item_id'] == 'current'
+    plugin._write_douban.assert_called_once()
+    assert plugin._write_douban.call_args.kwargs['subject_id'] == '200'
+    assert plugin.get_data('pending') == {'other': other}
+    archive = plugin.get_data('archive')[key]
+    assert archive['match_method'] == 'emby_douban' and archive['match_metadata']['douban_id'] == '200'
+    assert archive['match_year'] == 2021 and archive['matched_imdb'] == 'tt12345'
+    assert archive['image'].endswith('/poster.jpg')
+    assert not plugin.api_match(request)['success']
+    assert not plugin.get_data('manual_matches') and not plugin.get_data('corrections')
+    plugin.retry_management.assert_not_called()
+    plugin._fill_missing_images.assert_not_called()
+
+
+@pytest.mark.parametrize('block', ['disabled', 'server', 'range', 'unmatched', 'changed', 'reload', 'correction'])
+def test_single_retry_does_not_run_stale_or_disallowed_task(runtime, block):
+    plugin, queued, request = single_retry_case(runtime)
+    key = request['key']
+    assert plugin.api_match(request)['success']
+    run = queued[-1][1]
+    if block == 'disabled':
+        plugin.stop_service()
+    elif block == 'server':
+        plugin.save_data('direct_servers_v2', {'id': {'name': 'mp-server', 'enabled': False}})
+    elif block == 'range':
+        plugin.save_data('episode_range_jobs', {plugin._range_base(plugin.data['pending'][key]): {'state':'running'}})
+    elif block == 'unmatched':
+        plugin.api_match({'action': 'ignore', 'key': key})
+    elif block == 'changed':
+        plugin.data['pending'][key]['item_id'] = 'changed'
+    elif block == 'reload':
+        plugin.init_plugin({'enabled': True})
+    else:
+        plugin.api_match({'action': 'sync', 'key': key, 'subject_id': '333'})
+    run()
+    plugin._match_subject.assert_not_called()
+    plugin._write_douban.assert_not_called()
+    assert not plugin._pending_retries
+
+
+@pytest.mark.parametrize('failure, message', [('detail', '类型'), ('conflict', '冲突'), ('write', '写入'),
+                                              ('start', '播放完成'), ('exception', '重试未完成')])
+def test_single_retry_displays_current_failure(runtime, failure, message):
+    plugin, queued, request = single_retry_case(runtime)
+    if failure == 'detail':
+        plugin._subject_detail.return_value = None
+    elif failure == 'conflict':
+        plugin._subject_detail.return_value['media_type'] = 'TV'
+    elif failure == 'write':
+        plugin._write_douban.return_value = False
+    elif failure == 'start':
+        plugin.data['pending'][request['key']]['event'] = 'PlaybackStart'
+    else:
+        plugin._match_subject.side_effect = RuntimeError('private details')
+    assert plugin.api_match(request)['success']
+    queued[-1][1]()
+    row = next(r for r in plugin.api_management()['pending'] if r['key'] == request['key'])
+    assert not row['processing'] and message in row['operation'] and 'private details' not in row['operation']
+    if failure != 'write':
+        plugin._write_douban.assert_not_called()
+    if failure in {'detail', 'write', 'start'}:
+        assert row['subject_id'] == '200'
+    assert not plugin.get_data('manual_matches') and not plugin.get_data('corrections')
+
+
+def test_single_retry_preserves_manual_override(runtime):
+    plugin, queued, request = single_retry_case(runtime)
+    key = request['key']
+    plugin.save_data('manual_matches', {key: {'subject_id': '777', 'ignore': False}})
+    assert plugin.api_match(request)['success']
+    queued[-1][1]()
+    plugin._match_subject.assert_not_called()
+    assert plugin._write_douban.call_args.kwargs['subject_id'] == '777'
+    assert plugin.get_data('archive')[key]['match_method'] == 'manual'
+
+
+def test_single_retry_rejects_gap_and_recovers_from_queue_failure(runtime):
+    plugin, _, request = single_retry_case(runtime, range_unmapped=True)
+    assert not plugin.api_match(request)['success']
+    plugin.data['pending'][request['key']].pop('range_unmapped')
+    plugin._schedule_once = Mock(side_effect=RuntimeError('busy'))
+    assert not plugin.api_match(request)['success']
+    assert not plugin._pending_retries
+    plugin._write_douban.assert_not_called()

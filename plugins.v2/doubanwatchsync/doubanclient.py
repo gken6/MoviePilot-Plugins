@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from urllib.parse import urlsplit
 from http.cookies import SimpleCookie
 from typing import Any, Dict, Optional, Tuple
@@ -41,6 +42,7 @@ class DoubanClient:
         self.cookies: Dict[str, str] = self._parse_cookie(cookie)
         self._ck = self.cookies.get("ck") or ""
         self.last_error = ""
+        self.search_failed = False
         self.user_agent = ""
 
     # ---------------- 对外能力 ----------------
@@ -84,43 +86,62 @@ class DoubanClient:
         :param year: 已确认的电影年份或当前季首播年份。
         :param media_type: Emby 判定的搜索类型，S00 由调用方分别查询。
         :param season: 普通剧集当前季号。
-        :return: 至多二十个待进一步核验的豆瓣候选。
+        :return: 每个入口至多二十个待进一步核验的候选。
         """
         query = f"{title} 第{season}季 {year}" if media_type == "TV" and season > 1 else f"{title} {year}"
         try:
             from app.modules.douban.apiv2 import DoubanApi
             api = DoubanApi()
-            response = api.tv_search(query) if media_type == "TV" else api.movie_search(query)
         except Exception:
+            self.search_failed = True
             return []
+        # 聚合搜索与 MP 的电影/电视搜索是不同入口。用原名查聚合，避免年份被当作片名。
         candidates = []
-        for item in self._iter_items(response):
-            subject = str(item.get("id") or "")
-            if subject.isdigit():
+        replied = False
+        for method, keyword in (("search", title), ("tv_search" if media_type == "TV" else "movie_search", query)):
+            try:
+                response = getattr(api, method)(keyword)
+            except Exception:
+                continue
+            if not isinstance(response, dict) or not isinstance(response.get("items"), list):
+                continue
+            if response.get("code") not in (None, 0, "0") or response.get("error"):
+                continue
+            replied = True
+            for entry in response["items"][:20]:
+                if not isinstance(entry, dict):
+                    continue
+                item = entry.get("target") if isinstance(entry.get("target"), dict) else entry
+                subject = str(item.get("id") or entry.get("target_id") or "")
+                if not re.fullmatch(r"[1-9][0-9]{0,14}", subject):
+                    continue
+                kind = self._detail_type(item) or self._detail_type(entry)
+                if method == "search" and not kind:
+                    continue  # 聚合搜索也包含图书、音乐、人物。
                 candidates.append({**self._identity_fields(item), "subject_id": subject,
-                                   "title": str(item.get("title") or ""), "media_type": self._detail_type(item)})
-        return candidates[:20]
+                                   "title": str(item.get("title") or ""), "media_type": kind})
+        if not replied:
+            self.search_failed = True
+        return candidates
 
     @staticmethod
     def _identity_fields(detail: dict) -> dict:
-        """
-        提取公开条目用于名称、年份、IMDb 及季号核验的字段。
-
-        :param detail: 豆瓣候选或条目详情。
-        :return: 不含账号信息的身份字段。
-        """
-        import re
-        year = re.search(r"(?:18|19|20|21)\d{2}", str(detail.get("year") or ""))
-        aliases = detail.get("aka") or detail.get("aliases") or []
-        if isinstance(aliases, str):
-            aliases = [aliases]
-        if not isinstance(aliases, list):
-            aliases = []
-        imdb = str(detail.get("imdb_id") or detail.get("imdb") or "")
+        """规范化豆瓣搜索摘要、详情及 MP 别名字段。"""
+        extra = detail.get("extra") if isinstance(detail.get("extra"), dict) else {}
+        year = re.search(r"(?:18|19|20|21)\d{2}", str(detail.get("year") or extra.get("year") or ""))
+        aliases = []
+        for key in ("aka", "aliases", "names"):
+            values = detail.get(key)
+            if isinstance(values, str):
+                values = [values]
+            if isinstance(values, list):
+                aliases.extend(value for value in values if isinstance(value, str) and value)
+        attrs = detail.get("attrs") if isinstance(detail.get("attrs"), dict) else {}
+        imdb = str(detail.get("imdb_id") or detail.get("imdb") or attrs.get("imdb") or "")
         found = re.search(r"tt\d+", imdb, re.I)
         return {"year": int(year[0]) if year else 0, "original_title": str(detail.get("original_title") or ""),
-                "aliases": [str(value) for value in aliases if isinstance(value, str)],
-                "imdb_id": found[0].lower() if found else "", "season_number": detail.get("season_number") or 0}
+                "aliases": list(dict.fromkeys(aliases)), "imdb_id": found[0].lower() if found else "",
+                "season_number": detail.get("season_number") or 0}
 
     def find_by_imdb(self, imdb_id: str) -> Tuple[Optional[str], Optional[str]]:
         """
@@ -492,6 +513,8 @@ class DoubanClient:
             from app.modules.douban.apiv2 import DoubanApi
             api = DoubanApi()
             detail = api.tv_detail(subject_id) if media_type == "TV" else api.movie_detail(subject_id)
+            if isinstance(detail, dict) and detail.get("id") and str(detail["id"]) != str(subject_id):
+                return None
             if isinstance(detail, dict) and detail.get("title"):
                 pic = detail.get("pic") or {}
                 image = next((pic.get(key) for key in ("large", "normal", "medium", "small") if pic.get(key)), "") if isinstance(pic, dict) else ""
@@ -536,11 +559,11 @@ class DoubanClient:
     @staticmethod
     def _detail_type(detail: dict) -> str:
         """Only explicit Douban metadata is evidence; the requested API route is not."""
-        for key in ("type", "subtype"):
+        for key in ("type", "subtype", "target_type", "type_name", "media_type"):
             value = str(detail.get(key) or "").lower()
             if value in {"tv", "tvseries", "电视剧", "剧集"}:
                 return "TV"
-            if value in {"movie", "电影"}:
+            if value in {"movie", "mov", "电影"}:
                 return "MOV"
         if type(detail.get("is_tv")) is bool:
             return "TV" if detail["is_tv"] else "MOV"

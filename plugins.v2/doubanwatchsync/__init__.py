@@ -1,7 +1,7 @@
 """豆瓣观看同步：把媒体服务器的播放进度同步到豆瓣「书影音档案」。
 
 设计要点：
-1. 使用 Emby 的 IMDb，或通过 TMDB 编号取得 IMDb，准确对应豆瓣条目；
+1. 核验 Emby 豆瓣编号，依次尝试 IMDb、TMDB 转换及名称年份匹配；
 2. 手动编号优先；编号无结果时按名称、年份、类型和季号核对，不使用搜索首条；
 3. 网络请求全部放到宿主的延后任务里执行，不阻塞 webhook 事件线程；
 4. 同步失败的条目进入待处理队列，由定时服务重试。
@@ -79,7 +79,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
     plugin_name = "豆瓣观看同步"
     plugin_desc = "将在看、看完状态同步到豆瓣书影音档案；支持多媒体服务器路由、独立档案与重试队列。"
     plugin_icon = "https://raw.githubusercontent.com/gken6/MoviePilot-Plugins/main/icons/doubanwatchsync.svg"
-    plugin_version = "2.3.14"
+    plugin_version = "2.3.15"
     plugin_author = "gken6"
     author_url = "https://github.com/gken6"
     plugin_config_prefix = "doubanwatchsync_"
@@ -699,6 +699,9 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
         season = self._to_int(payload.get("season"), 0, 0)
         episode = self._to_int(payload.get("episode"), 0, 0)
         server_name = str(payload.get("server_name") or "")
+        if media_type in _MOVIE_TYPES and payload.get("event") and not self._is_finished_event(payload):
+            # 开播时不发起电影匹配，防止尚未看完就产生失败记录。
+            return
         key = self._routing_key(payload)
         if payload.get("range_unmapped"):
             payload["subject_error"] = "当前集数尚未设置分段豆瓣编号，请手动匹配"
@@ -717,13 +720,15 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
             detail = self._subject_detail(client, str(subject_id), media_type)
             if not detail:
                 payload["subject_error"] = "无法确认豆瓣条目类型，请稍后重试"
-                self._save_pending(key, payload, subject_name, season, media_type, "do", str(subject_id))
+                self._save_pending(key, payload, subject_name, season, media_type,
+                                   "do" if media_type == "TV" else "collect", str(subject_id))
                 return
             media_type = detail["media_type"]
-            if (payload.get("match_method") in {"imdb", "tmdb_imdb", "title_year"}
-                    and self._source_kind(payload) == "TV" and season > 0 and media_type != "TV"):
-                payload["subject_error"] = "编号对应豆瓣影片，与当前普通剧集冲突，请手动核对"
-                self._save_pending(key, payload, title, season, "TV", "do")
+            conflict = self._auto_type_conflict(payload, media_type) or self._auto_range_conflict(payload, detail)
+            if conflict:
+                payload["subject_error"] = conflict
+                source = self._source_kind(payload)
+                self._save_pending(key, payload, title, season, source, "do" if source == "TV" else "collect")
                 return
             subject_name = detail.get("title") or subject_name
             key, payload = self._bind_subject_kind(key, payload, media_type)
@@ -750,7 +755,7 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 return
 
         if not subject_id:
-            logger.warn(f"{title} 未找到豆瓣条目，跳过本次同步")
+            logger.warn(f"{title} 匹配未完成：{payload.get('subject_error') or '尚未确认豆瓣编号'}")
             self._save_pending(key, payload, title, season, media_type, status)
             return
 
@@ -758,13 +763,15 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
         if self._write_douban(client, "set_status", subject_id=subject_id, status=status, private=self._private):
             logger.info(f"{display} 同步到档案成功（{self._status_text(status)}）")
             # 海报优先用豆瓣官方竖版，取不到再退回媒体服务器的图
-            image = client.get_subject_image(subject_id, media_type) or payload.get("image") or ""
+            image = detail.get("image") or client.get_subject_image(subject_id, media_type) or payload.get("image") or ""
             self._save_archive(key, payload, subject_name or title, subject_id,
                                season, media_type, status, display, image=image)
             self._drop_pending(key)
             return
 
         logger.error(f"{display} 同步到档案失败，加入待重试队列")
+        error = getattr(client, "last_error", "")
+        payload["subject_error"] = error if isinstance(error, str) and error else "豆瓣未确认写入成功，请重试"
         self._save_pending(key, payload, subject_name or title, season, media_type, status, subject_id)
 
     def retry_pending(self) -> None:
@@ -788,66 +795,93 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
         logger.info(f"开始重试豆瓣同步失败队列，共 {len(pending)} 条")
         client = DoubanClient(cookie=self._load_cookie())
 
-        for key, record in pending.items():
-            with self._sync_lock, self._get_record_lock(key):
-                record = (self.get_data(_KEY_PENDING) or {}).get(key)
-                if not isinstance(record, dict):
-                    continue
+        for key in pending:
+            self._retry_pending_item(key, client)
+
+    def _pending_failed(self, key: str, record: dict, message: str) -> None:
+        """保留最新识别结果与失败阶段，不恢复已删除或已移走的记录。"""
+        with self._lock:
+            pending = dict(self.get_data(_KEY_PENDING) or {})
+            if key in pending:
+                pending[key] = {**record, "error": message}
+                self.save_data(_KEY_PENDING, pending)
+
+    def _retry_pending_item(self, key: str, client=None, *, job=None, expected=None) -> None:
+        """单项和定时重试使用同一匹配与播放状态判定，执行前重新核对待同步记录。"""
+        with self._sync_lock, self._get_record_lock(key):
+            with self._lock:
+                if not self._enabled or self._pending_retries.get(key) != job:
+                    return
+                current = (self.get_data(_KEY_PENDING) or {}).get(key)
+                if not isinstance(current, dict) or (expected is not None and expected != current):
+                    return
+                record = dict(current)
                 if record.get("range_unmapped") or self._manual_guard(key) or not self._direct_record_allowed(record):
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                subject_id = self._manual_subject(key)
-                status = str(record.get("status") or "do")
-                display = str(record.get("display") or key)
+                    return
+            display = str(record.get("display") or key)
+            try:
+                if client is None:
+                    client = DoubanClient(cookie=self._load_cookie())
                 reader = self._reader(record.get("server_name"), username=record.get("user_name"))
-                if subject_id:
-                    record["match_method"] = "manual"
+                subject_id = self._manual_subject(key)
+                manual = bool(subject_id)
+                record.pop("subject_error", None)
+                if manual:
+                    record.update(subject_id=subject_id, match_method="manual", matched_imdb="", match_year=0)
                 else:
+                    record.update(subject_id="", match_method="", matched_imdb="", match_year=0,
+                                  subject_name=record.get("source_title") or record.get("title") or "")
                     subject_name, subject_id = self._match_subject(record, reader)
                     if not subject_id:
-                        record["subject_id"] = ""
-                        record["error"] = record.get("subject_error") or "尚未确认豆瓣编号"
-                        with self._lock:
-                            current = self.get_data(_KEY_PENDING) or {}
-                            if key in current:
-                                current[key] = record
-                                self.save_data(_KEY_PENDING, current)
-                        logger.warn(f"{display} 尚未按编号确认豆瓣条目")
-                        continue
+                        self._pending_failed(key, record, record.get("subject_error") or "尚未确认豆瓣编号")
+                        logger.warn(f"{display} 重试匹配未完成：{record.get('subject_error') or '尚未确认豆瓣编号'}")
+                        return
                     record.update(subject_id=subject_id, subject_name=subject_name)
-                hint = self._source_kind(record)
-                detail = self._subject_detail(client, subject_id, hint)
+                detail = self._subject_detail(client, subject_id, self._source_kind(record))
                 if not detail:
-                    continue
+                    self._pending_failed(key, record, "无法确认豆瓣条目类型，请稍后重试")
+                    return
                 kind = detail["media_type"]
-                if (record.get("match_method") in {"imdb", "tmdb_imdb", "title_year"}
-                        and self._source_kind(record) == "TV" and int(record.get("season") or 0) > 0 and kind != "TV"):
-                    continue
+                if not manual:
+                    conflict = self._auto_type_conflict(record, kind) or self._auto_range_conflict(record, detail)
+                    if conflict:
+                        record["subject_id"] = ""
+                        record["subject_name"] = record.get("source_title") or record.get("title") or ""
+                        self._pending_failed(key, record, conflict)
+                        return
                 key, record = self._bind_subject_kind(key, record, kind)
                 record.update(type=kind, subject_name=detail.get("title") or record.get("subject_name"))
                 if detail.get("title"):
                     record["display"] = detail["title"]
+                if detail.get("image"):
+                    record["image"] = detail["image"]
                 if kind == "MOV":
-                    reader = self._reader(record.get("server_name"), username=record.get("user_name"))
                     if not self._movie_finished(record, reader):
-                        continue
+                        self._pending_failed(key, record, "已匹配，尚未确认影片已播放完成")
+                        return
                     status = record["status"] = "collect"
                 else:
                     payload = {**record, "title": record.get("source_title") or record.get("title") or ""}
-                    reader = self._reader(record.get("server_name"), username=record.get("user_name"))
-                    status = self._resolve_status(payload, reader, "TV", int(record.get("season") or 0), int(record.get("episode") or 0), subject_id)
-                    if status != "collect" and not payload.get("completion_known") and self._completed_subject(subject_id, int(record.get("season") or 0)):
-                        continue
+                    season = int(record.get("season") or 0)
+                    status = self._resolve_status(payload, reader, "TV", season, int(record.get("episode") or 0), subject_id)
+                    if status != "collect" and not payload.get("completion_known") and self._completed_subject(subject_id, season):
+                        self._pending_failed(key, record, "播放进度读取不完整，保留原看过状态，请稍后重试")
+                        return
                     record.update({name: payload.get(name) for name in
                                    ("work_episodes", "watched_episodes", "expected_episodes", "progress_servers")})
                     record["status"] = status
+                if not self._enabled or not self._direct_record_allowed(record) or (job and job not in self._pending_retries.values()):
+                    return
                 if self._write_douban(client, "set_status", subject_id=subject_id, status=status, private=self._private):
-                    record["subject_id"] = subject_id
                     logger.info(f"{display} 重试同步成功")
                     self._move_pending_to_archive(key, record)
                 else:
+                    error = getattr(client, "last_error", "")
+                    self._pending_failed(key, record, error if isinstance(error, str) and error else "写入豆瓣失败，请稍后重试")
                     logger.warn(f"{display} 重试仍然失败")
+            except Exception as error:
+                logger.warn(f"{display} 重试异常：{type(error).__name__}")
+                self._pending_failed(key, record, "重试未完成，请检查媒体服务器与豆瓣连接后重试")
 
     def rescan_archive(self) -> Dict[str, Any]:
         """
@@ -925,6 +959,13 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                         summary["skipped"] += 1
                         continue
                     kind = detail["media_type"]
+                    if not self._manual_subject(key):
+                        probe = {**record, "match_method": "rescan"}
+                        conflict = self._auto_type_conflict(probe, kind) or self._auto_range_conflict(probe, detail)
+                        if conflict:
+                            step["result"] = conflict
+                            summary["skipped"] += 1
+                            continue
                     key, record = self._bind_subject_kind(key, record, kind)
                     if kind == "MOV":
                         if not self._movie_finished(record, reader):
@@ -1121,6 +1162,10 @@ class DoubanWatchSync(SubjectRouting, AutomaticLogin, WatchManagement, _PluginBa
                 "title": record.get("display") or key,
                 "subject_name": record.get("subject_name") or "",
                 "subject_id": record.get("subject_id") or "",
+                "match_metadata": record.get("match_metadata") or {},
+                "match_method": record.get("match_method") or "",
+                "matched_imdb": record.get("matched_imdb") or "",
+                "match_year": int(record.get("match_year") or 0),
                 "season": record.get("season") or 0,
                 "episode": record.get("episode") or 0,
                 "source_media_type": record.get("source_media_type") or record.get("type") or "",

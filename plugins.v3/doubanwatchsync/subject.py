@@ -43,15 +43,20 @@ class SubjectRouting(EpisodeRanges, IdentifierMatching):
             if self._prepare_login(client):
                 detail = client.get_subject_info(subject_id, hint)
         if isinstance(detail, dict) and detail.get("media_type") in {"MOV", "TV"}:
-            with self._lock:
-                cache = self.get_data("subject_details") or {}
-                cache[subject_id] = {key: detail.get(key) for key in ("title", "image", "media_type", "episodes_count")}
-                cache[subject_id].update(expires=time.time() + 21600, source="douban")
-                self.save_data("subject_details", cache)
-            self._remember_subject_info(subject_id, detail)
+            self._cache_subject_detail(subject_id, detail)
             return detail
         # A failed fetch does not turn the media server's type into a Douban type.
         return dict(saved) if saved.get("media_type") in {"MOV", "TV"} else None
+
+    def _cache_subject_detail(self, subject_id, detail):
+        """复用已核实的详情，保留后续重试和写入前检查所需的季号和 IMDb。"""
+        with self._lock:
+            cache = self.get_data("subject_details") or {}
+            fields = ("title", "image", "media_type", "episodes_count", "season_number", "imdb_id", "year")
+            cache[subject_id] = {key: detail.get(key) for key in fields}
+            cache[subject_id].update(expires=time.time() + 21600, source="douban")
+            self.save_data("subject_details", cache)
+        self._remember_subject_info(subject_id, detail)
 
     def _bind_subject_kind(self, key, record, kind):
         if record.get("episode_start") and kind != "TV":
