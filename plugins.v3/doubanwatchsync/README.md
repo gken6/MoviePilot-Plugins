@@ -1,4 +1,4 @@
-# 豆瓣观看同步 2.3.16（MoviePilot V3）
+# 豆瓣观看同步 2.3.17（MoviePilot V3）
 
 由 gken6 维护。感谢 [honue](https://github.com/honue/MoviePilot-Plugins) 的“豆瓣书影音档案”插件。本插件中读取 MoviePilot 已配置媒体服务器的非直连功能，参考该插件改编；独立直连 Emby 的功能由 gken6 自主提出并设计，不依赖 MP 媒体服务器配置。来源与许可见 [NOTICE.md](NOTICE.md)。本次登录态调整保持 MP 媒体服务器的选择、用户名筛选、Webhook、轮询及观看状态判定逻辑。
 

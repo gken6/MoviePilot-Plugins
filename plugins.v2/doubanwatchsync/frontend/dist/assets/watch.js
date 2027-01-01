@@ -216,7 +216,7 @@ export const Config = defineComponent({
         h('section', { class: 'dw-native dw-settings' }, [h('h3', '同步操作'),
           h('p', { class: 'dw-subtle' }, '需要手动处理历史记录时使用；勾选后保存执行一次。'),
           renderNative(formFields(rows.value[7], ['onlyonce', 'rescan']), model)]),
-        h('section', { class: 'dw-native dw-settings' }, [h('h3', '仪表盘显示'),
+        h('section', { class: 'dw-native dw-settings dw-dashboard-settings' }, [h('h3', '仪表盘显示'),
           h('p', { class: 'dw-subtle' }, '控制仪表盘显示的月份、每月条目数量和封面，不影响实际同步。'),
           ...rows.value.slice(8, 10).map(row => renderNative(row, model))]),
         error.value ? h('div', { role: 'alert', class: 'dw-notice dw-error' }, error.value) : null,
